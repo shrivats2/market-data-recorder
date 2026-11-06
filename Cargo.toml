@@ -1,0 +1,18 @@
+[package]
+name = "market-data-recorder"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Deterministic dual-venue (Binance + Kraken) market-data recorder, versioned raw tape, book reducer, checkpoint recovery, and as-of audit CLI."
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+crc32fast = "1.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["raw_value"] }
+sha2 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "fs"] }
+
+[dev-dependencies]
+tempfile = "3.16"

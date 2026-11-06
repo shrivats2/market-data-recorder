@@ -1,0 +1,5 @@
+target/
+*.tape.tmp
+data/
+benchmarks/results/*.tmp.json
+.DS_Store
