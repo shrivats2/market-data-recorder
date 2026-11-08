@@ -1,0 +1,660 @@
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
+
+use sha2::{Digest, Sha256};
+
+use crate::adapter::VenueEvent;
+use crate::checkpoint::{CHECKPOINT_VERSION, ReplayCheckpoint, VenueBookCheckpoint};
+use crate::tape::TapeRecord;
+use crate::types::{
+    BookLevel, BookValidity, FixedPoint, Incident, InvalidReason, TopOfBook, Venue,
+    kraken_checksum_token,
+};
+
+const MAX_BINANCE_BUFFER: usize = 4096;
+
+#[derive(Debug, Clone)]
+pub struct OrderBook {
+    pub bids: BTreeMap<Reverse<FixedPoint>, BookLevel>,
+    pub asks: BTreeMap<FixedPoint, BookLevel>,
+}
+
+impl Default for OrderBook {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OrderBook {
+    pub fn new() -> Self {
+        Self {
+            bids: BTreeMap::new(),
+            asks: BTreeMap::new(),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.bids.clear();
+        self.asks.clear();
+    }
+
+    pub fn apply_side_updates(&mut self, is_bid: bool, levels: Vec<BookLevel>) {
+        for lvl in levels {
+            if lvl.qty.is_zero() {
+                if is_bid {
+                    self.bids.remove(&Reverse(lvl.price));
+                } else {
+                    self.asks.remove(&lvl.price);
+                }
+            } else if is_bid {
+                self.bids.insert(Reverse(lvl.price), lvl);
+            } else {
+                self.asks.insert(lvl.price, lvl);
+            }
+        }
+    }
+
+    pub fn top_of_book(&self) -> TopOfBook {
+        let best_bid = self.bids.values().next();
+        let best_ask = self.asks.values().next();
+        TopOfBook {
+            bid_price: best_bid.map(|l| l.price),
+            bid_qty: best_bid.map(|l| l.qty),
+            ask_price: best_ask.map(|l| l.price),
+            ask_qty: best_ask.map(|l| l.qty),
+        }
+    }
+
+    /// Kraken WebSocket v2 CRC32 over top 10 asks (low->high) + top 10 bids (high->low).
+    pub fn kraken_top10_crc32(&self) -> u32 {
+        let mut payload = String::with_capacity(320);
+        for lvl in self.asks.values().take(10) {
+            payload.push_str(&kraken_checksum_token(&lvl.price_token));
+            payload.push_str(&kraken_checksum_token(&lvl.qty_token));
+        }
+        for lvl in self.bids.values().take(10) {
+            payload.push_str(&kraken_checksum_token(&lvl.price_token));
+            payload.push_str(&kraken_checksum_token(&lvl.qty_token));
+        }
+        crc32fast::hash(payload.as_bytes())
+    }
+
+    pub fn to_vec_pair(&self) -> (Vec<BookLevel>, Vec<BookLevel>) {
+        (
+            self.bids.values().cloned().collect(),
+            self.asks.values().cloned().collect(),
+        )
+    }
+
+    pub fn from_vecs(bids: Vec<BookLevel>, asks: Vec<BookLevel>) -> Self {
+        let mut book = Self::new();
+        book.apply_side_updates(true, bids);
+        book.apply_side_updates(false, asks);
+        book
+    }
+}
+
+#[derive(Debug, Clone)]
+struct BufferedDiff {
+    first_update_id: u64,
+    final_update_id: u64,
+    bids: Vec<BookLevel>,
+    asks: Vec<BookLevel>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BinanceBookState {
+    pub book: OrderBook,
+    pub validity: BookValidity,
+    pub last_update_id: Option<u64>,
+    pub awaiting_bridge_for_snapshot: Option<u64>,
+    pub last_receipt_ns: Option<u64>,
+    pub last_ordinal: Option<u64>,
+    pub duplicates_ignored: u64,
+    buffered: Vec<BufferedDiff>,
+    active_incident_idx: Option<usize>,
+}
+
+impl Default for BinanceBookState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BinanceBookState {
+    pub fn new() -> Self {
+        Self {
+            book: OrderBook::new(),
+            validity: BookValidity::Invalid {
+                reason: InvalidReason::Uninitialized,
+                since_ordinal: 0,
+                raw_offset: 0,
+            },
+            last_update_id: None,
+            awaiting_bridge_for_snapshot: None,
+            last_receipt_ns: None,
+            last_ordinal: None,
+            duplicates_ignored: 0,
+            buffered: Vec::new(),
+            active_incident_idx: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct KrakenBookState {
+    pub book: OrderBook,
+    pub validity: BookValidity,
+    pub last_checksum: Option<u32>,
+    pub last_receipt_ns: Option<u64>,
+    pub last_ordinal: Option<u64>,
+    pub duplicates_ignored: u64,
+    active_incident_idx: Option<usize>,
+}
+
+impl Default for KrakenBookState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KrakenBookState {
+    pub fn new() -> Self {
+        Self {
+            book: OrderBook::new(),
+            validity: BookValidity::Invalid {
+                reason: InvalidReason::Uninitialized,
+                since_ordinal: 0,
+                raw_offset: 0,
+            },
+            last_checksum: None,
+            last_receipt_ns: None,
+            last_ordinal: None,
+            duplicates_ignored: 0,
+            active_incident_idx: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DualVenueReducer {
+    pub instrument: String,
+    pub binance: BinanceBookState,
+    pub kraken: KrakenBookState,
+    pub incidents: Vec<Incident>,
+    pub next_incident_id: u64,
+    pub last_capture_ordinal: u64,
+    pub last_receipt_ns: u64,
+    pub last_raw_offset: u64,
+}
+
+impl DualVenueReducer {
+    pub fn new(instrument: impl Into<String>) -> Self {
+        Self {
+            instrument: instrument.into(),
+            binance: BinanceBookState::new(),
+            kraken: KrakenBookState::new(),
+            incidents: Vec::new(),
+            next_incident_id: 1,
+            last_capture_ordinal: 0,
+            last_receipt_ns: 0,
+            last_raw_offset: 0,
+        }
+    }
+
+    pub fn from_checkpoint(ckpt: ReplayCheckpoint) -> Self {
+        let mut r = Self::new(ckpt.instrument);
+        r.last_capture_ordinal = ckpt.last_capture_ordinal;
+        r.last_receipt_ns = ckpt.last_receipt_ns;
+        r.last_raw_offset = ckpt.raw_offset;
+        r.next_incident_id = ckpt.next_incident_id;
+        r.incidents = ckpt.incidents;
+
+        r.binance.book = OrderBook::from_vecs(ckpt.binance.bids, ckpt.binance.asks);
+        r.binance.validity = ckpt.binance.validity;
+        r.binance.last_update_id = ckpt.binance.last_update_id;
+        r.binance.last_receipt_ns = ckpt.binance.last_receipt_ns;
+        r.binance.last_ordinal = ckpt.binance.last_ordinal;
+        r.binance.duplicates_ignored = ckpt.binance.duplicates_ignored;
+        r.binance.active_incident_idx = r
+            .incidents
+            .iter()
+            .rposition(|i| i.venue == Venue::Binance && i.restored_ordinal.is_none());
+
+        r.kraken.book = OrderBook::from_vecs(ckpt.kraken.bids, ckpt.kraken.asks);
+        r.kraken.validity = ckpt.kraken.validity;
+        r.kraken.last_checksum = ckpt.kraken.last_checksum;
+        r.kraken.last_receipt_ns = ckpt.kraken.last_receipt_ns;
+        r.kraken.last_ordinal = ckpt.kraken.last_ordinal;
+        r.kraken.duplicates_ignored = ckpt.kraken.duplicates_ignored;
+        r.kraken.active_incident_idx = r
+            .incidents
+            .iter()
+            .rposition(|i| i.venue == Venue::Kraken && i.restored_ordinal.is_none());
+
+        r
+    }
+
+    pub fn to_checkpoint(&self, raw_offset: u64) -> ReplayCheckpoint {
+        let (b_bids, b_asks) = self.binance.book.to_vec_pair();
+        let (k_bids, k_asks) = self.kraken.book.to_vec_pair();
+        ReplayCheckpoint {
+            checkpoint_version: CHECKPOINT_VERSION,
+            instrument: self.instrument.clone(),
+            raw_offset,
+            last_capture_ordinal: self.last_capture_ordinal,
+            last_receipt_ns: self.last_receipt_ns,
+            canonical_hash: self.canonical_hash(),
+            binance: VenueBookCheckpoint {
+                bids: b_bids,
+                asks: b_asks,
+                validity: self.binance.validity.clone(),
+                last_update_id: self.binance.last_update_id,
+                last_checksum: None,
+                last_receipt_ns: self.binance.last_receipt_ns,
+                last_ordinal: self.binance.last_ordinal,
+                duplicates_ignored: self.binance.duplicates_ignored,
+            },
+            kraken: VenueBookCheckpoint {
+                bids: k_bids,
+                asks: k_asks,
+                validity: self.kraken.validity.clone(),
+                last_update_id: None,
+                last_checksum: self.kraken.last_checksum,
+                last_receipt_ns: self.kraken.last_receipt_ns,
+                last_ordinal: self.kraken.last_ordinal,
+                duplicates_ignored: self.kraken.duplicates_ignored,
+            },
+            incidents: self.incidents.clone(),
+            next_incident_id: self.next_incident_id,
+        }
+    }
+
+    pub fn apply_event(&mut self, record: &TapeRecord, event: VenueEvent) {
+        self.last_capture_ordinal = record.capture_ordinal;
+        self.last_receipt_ns = record.receipt_ns;
+        self.last_raw_offset = record.next_offset;
+
+        match event {
+            VenueEvent::BinanceSnapshot {
+                last_update_id,
+                bids,
+                asks,
+            } => {
+                self.apply_binance_snapshot(record, last_update_id, bids, asks);
+            }
+            VenueEvent::BinanceDiff {
+                first_update_id,
+                final_update_id,
+                bids,
+                asks,
+                ..
+            } => {
+                self.apply_binance_diff(record, first_update_id, final_update_id, bids, asks);
+            }
+            VenueEvent::KrakenBook {
+                is_snapshot,
+                bids,
+                asks,
+                checksum,
+            } => {
+                self.apply_kraken_book(record, is_snapshot, bids, asks, checksum);
+            }
+            VenueEvent::IngestionLoss {
+                dropped_count,
+                first_ordinal,
+                last_ordinal,
+            } => {
+                let reason = InvalidReason::IngestionOverflow {
+                    dropped_count,
+                    first_ordinal,
+                    last_ordinal,
+                };
+                self.mark_binance_invalid(record, reason.clone());
+                self.mark_kraken_invalid(record, reason);
+            }
+        }
+    }
+
+    fn mark_binance_invalid(&mut self, record: &TapeRecord, reason: InvalidReason) {
+        self.binance.validity = BookValidity::Invalid {
+            reason: reason.clone(),
+            since_ordinal: record.capture_ordinal,
+            raw_offset: record.raw_offset,
+        };
+        if self.binance.active_incident_idx.is_none() {
+            let id = self.next_incident_id;
+            self.next_incident_id += 1;
+            self.incidents.push(Incident {
+                id,
+                venue: Venue::Binance,
+                instrument: self.instrument.clone(),
+                reason,
+                detected_ordinal: record.capture_ordinal,
+                detected_receipt_ns: record.receipt_ns,
+                detected_raw_offset: record.raw_offset,
+                restored_ordinal: None,
+                restored_receipt_ns: None,
+                restored_raw_offset: None,
+            });
+            self.binance.active_incident_idx = Some(self.incidents.len() - 1);
+        }
+    }
+
+    fn close_binance_incident(&mut self, record: &TapeRecord) {
+        if let Some(idx) = self.binance.active_incident_idx.take()
+            && let Some(inc) = self.incidents.get_mut(idx)
+        {
+            inc.restored_ordinal = Some(record.capture_ordinal);
+            inc.restored_receipt_ns = Some(record.receipt_ns);
+            inc.restored_raw_offset = Some(record.raw_offset);
+        }
+    }
+
+    fn mark_kraken_invalid(&mut self, record: &TapeRecord, reason: InvalidReason) {
+        self.kraken.validity = BookValidity::Invalid {
+            reason: reason.clone(),
+            since_ordinal: record.capture_ordinal,
+            raw_offset: record.raw_offset,
+        };
+        if self.kraken.active_incident_idx.is_none() {
+            let id = self.next_incident_id;
+            self.next_incident_id += 1;
+            self.incidents.push(Incident {
+                id,
+                venue: Venue::Kraken,
+                instrument: self.instrument.clone(),
+                reason,
+                detected_ordinal: record.capture_ordinal,
+                detected_receipt_ns: record.receipt_ns,
+                detected_raw_offset: record.raw_offset,
+                restored_ordinal: None,
+                restored_receipt_ns: None,
+                restored_raw_offset: None,
+            });
+            self.kraken.active_incident_idx = Some(self.incidents.len() - 1);
+        }
+    }
+
+    fn close_kraken_incident(&mut self, record: &TapeRecord) {
+        if let Some(idx) = self.kraken.active_incident_idx.take()
+            && let Some(inc) = self.incidents.get_mut(idx)
+        {
+            inc.restored_ordinal = Some(record.capture_ordinal);
+            inc.restored_receipt_ns = Some(record.receipt_ns);
+            inc.restored_raw_offset = Some(record.raw_offset);
+        }
+    }
+
+    fn apply_binance_snapshot(
+        &mut self,
+        record: &TapeRecord,
+        snapshot_id: u64,
+        bids: Vec<BookLevel>,
+        asks: Vec<BookLevel>,
+    ) {
+        self.binance.book.clear();
+        self.binance.book.apply_side_updates(true, bids);
+        self.binance.book.apply_side_updates(false, asks);
+        self.binance.last_update_id = Some(snapshot_id);
+        self.binance.last_receipt_ns = Some(record.receipt_ns);
+        self.binance.last_ordinal = Some(record.capture_ordinal);
+        self.binance.awaiting_bridge_for_snapshot = Some(snapshot_id);
+
+        // Drain buffered updates according to Binance Spot bridging rule:
+        // drop u <= snapshot_id; first bridge must satisfy U <= snapshot_id + 1 <= u.
+        let buffered = std::mem::take(&mut self.binance.buffered);
+        if buffered.is_empty() {
+            // If book had no open incident (initial clean snapshot), keep pending bridge or valid snapshot
+            if self.binance.active_incident_idx.is_none() {
+                self.binance.validity = BookValidity::Valid;
+            }
+            return;
+        }
+
+        let mut bridged = false;
+        for diff in buffered {
+            if !bridged {
+                if diff.final_update_id <= snapshot_id {
+                    self.binance.duplicates_ignored += 1;
+                    continue;
+                }
+                if diff.first_update_id <= snapshot_id + 1 && diff.final_update_id > snapshot_id {
+                    bridged = true;
+                    self.binance.awaiting_bridge_for_snapshot = None;
+                    self.binance.book.apply_side_updates(true, diff.bids);
+                    self.binance.book.apply_side_updates(false, diff.asks);
+                    self.binance.last_update_id = Some(diff.final_update_id);
+                    self.binance.last_receipt_ns = Some(record.receipt_ns);
+                    self.binance.last_ordinal = Some(record.capture_ordinal);
+                    self.binance.validity = BookValidity::Valid;
+                    self.close_binance_incident(record);
+                } else {
+                    self.binance.awaiting_bridge_for_snapshot = None;
+                    self.mark_binance_invalid(
+                        record,
+                        InvalidReason::SequenceGap {
+                            expected_next: snapshot_id + 1,
+                            got_first: diff.first_update_id,
+                        },
+                    );
+                    break;
+                }
+            } else {
+                self.apply_continuous_binance_diff(
+                    record,
+                    diff.first_update_id,
+                    diff.final_update_id,
+                    diff.bids,
+                    diff.asks,
+                );
+                if matches!(self.binance.validity, BookValidity::Invalid { .. }) {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn apply_binance_diff(
+        &mut self,
+        record: &TapeRecord,
+        first_u: u64,
+        final_u: u64,
+        bids: Vec<BookLevel>,
+        asks: Vec<BookLevel>,
+    ) {
+        // Case 1: waiting for initial snapshot or fresh recovery snapshot
+        if self.binance.last_update_id.is_none()
+            || (matches!(self.binance.validity, BookValidity::Invalid { .. })
+                && self.binance.awaiting_bridge_for_snapshot.is_none())
+        {
+            if self.binance.buffered.len() < MAX_BINANCE_BUFFER {
+                self.binance.buffered.push(BufferedDiff {
+                    first_update_id: first_u,
+                    final_update_id: final_u,
+                    bids,
+                    asks,
+                });
+            }
+            return;
+        }
+
+        // Case 2: snapshot loaded and waiting for bridging diff (U <= snap + 1 <= u)
+        if let Some(snap_id) = self.binance.awaiting_bridge_for_snapshot {
+            if final_u <= snap_id {
+                self.binance.duplicates_ignored += 1;
+                return;
+            }
+            if first_u <= snap_id + 1 && final_u > snap_id {
+                self.binance.awaiting_bridge_for_snapshot = None;
+                self.binance.book.apply_side_updates(true, bids);
+                self.binance.book.apply_side_updates(false, asks);
+                self.binance.last_update_id = Some(final_u);
+                self.binance.last_receipt_ns = Some(record.receipt_ns);
+                self.binance.last_ordinal = Some(record.capture_ordinal);
+                self.binance.validity = BookValidity::Valid;
+                self.close_binance_incident(record);
+                return;
+            } else {
+                self.binance.awaiting_bridge_for_snapshot = None;
+                self.mark_binance_invalid(
+                    record,
+                    InvalidReason::SequenceGap {
+                        expected_next: snap_id + 1,
+                        got_first: first_u,
+                    },
+                );
+                return;
+            }
+        }
+
+        // Case 3: normal synchronized continuous stream
+        self.apply_continuous_binance_diff(record, first_u, final_u, bids, asks);
+    }
+
+    fn apply_continuous_binance_diff(
+        &mut self,
+        record: &TapeRecord,
+        first_u: u64,
+        final_u: u64,
+        bids: Vec<BookLevel>,
+        asks: Vec<BookLevel>,
+    ) {
+        let local_u = self.binance.last_update_id.unwrap_or(0);
+        if final_u <= local_u {
+            self.binance.duplicates_ignored += 1;
+            return;
+        }
+        let expected_next = local_u + 1;
+        if first_u > expected_next {
+            self.mark_binance_invalid(
+                record,
+                InvalidReason::SequenceGap {
+                    expected_next,
+                    got_first: first_u,
+                },
+            );
+            return;
+        }
+
+        self.binance.book.apply_side_updates(true, bids);
+        self.binance.book.apply_side_updates(false, asks);
+        self.binance.last_update_id = Some(final_u);
+        self.binance.last_receipt_ns = Some(record.receipt_ns);
+        self.binance.last_ordinal = Some(record.capture_ordinal);
+    }
+
+    fn apply_kraken_book(
+        &mut self,
+        record: &TapeRecord,
+        is_snapshot: bool,
+        bids: Vec<BookLevel>,
+        asks: Vec<BookLevel>,
+        checksum: u32,
+    ) {
+        if is_snapshot {
+            self.kraken.book.clear();
+            self.kraken.book.apply_side_updates(true, bids);
+            self.kraken.book.apply_side_updates(false, asks);
+            let actual = self.kraken.book.kraken_top10_crc32();
+            self.kraken.last_checksum = Some(checksum);
+            self.kraken.last_receipt_ns = Some(record.receipt_ns);
+            self.kraken.last_ordinal = Some(record.capture_ordinal);
+            if actual == checksum {
+                self.kraken.validity = BookValidity::Valid;
+                self.close_kraken_incident(record);
+            } else {
+                self.mark_kraken_invalid(
+                    record,
+                    InvalidReason::ChecksumMismatch {
+                        expected: checksum,
+                        actual,
+                    },
+                );
+            }
+            return;
+        }
+
+        // Incremental Kraken update: ignore if currently invalid until fresh snapshot restores book
+        if matches!(self.kraken.validity, BookValidity::Invalid { .. }) {
+            return;
+        }
+
+        // Apply ALL updates in the message before validating CRC32
+        self.kraken.book.apply_side_updates(true, bids);
+        self.kraken.book.apply_side_updates(false, asks);
+        let actual = self.kraken.book.kraken_top10_crc32();
+        self.kraken.last_checksum = Some(checksum);
+        self.kraken.last_receipt_ns = Some(record.receipt_ns);
+        self.kraken.last_ordinal = Some(record.capture_ordinal);
+
+        if actual != checksum {
+            self.mark_kraken_invalid(
+                record,
+                InvalidReason::ChecksumMismatch {
+                    expected: checksum,
+                    actual,
+                },
+            );
+        }
+    }
+
+    pub fn canonical_hash(&self) -> String {
+        let mut h = Sha256::new();
+        h.update(self.instrument.as_bytes());
+        hash_venue_book(
+            &mut h,
+            Venue::Binance,
+            &self.binance.book,
+            &self.binance.validity,
+        );
+        hash_venue_book(
+            &mut h,
+            Venue::Kraken,
+            &self.kraken.book,
+            &self.kraken.validity,
+        );
+        for inc in &self.incidents {
+            h.update(inc.id.to_le_bytes());
+            h.update([inc.venue as u8]);
+            h.update(inc.detected_ordinal.to_le_bytes());
+            if let Some(r) = inc.restored_ordinal {
+                h.update(r.to_le_bytes());
+            }
+        }
+        format!("{:x}", h.finalize())
+    }
+
+    pub fn canonical_books_digest(&self) -> String {
+        let mut h = Sha256::new();
+        hash_venue_book(
+            &mut h,
+            Venue::Binance,
+            &self.binance.book,
+            &self.binance.validity,
+        );
+        hash_venue_book(
+            &mut h,
+            Venue::Kraken,
+            &self.kraken.book,
+            &self.kraken.validity,
+        );
+        format!("{:x}", h.finalize())
+    }
+}
+
+fn hash_venue_book(h: &mut Sha256, venue: Venue, book: &OrderBook, validity: &BookValidity) {
+    h.update([venue as u8]);
+    let valid_flag = matches!(validity, BookValidity::Valid) as u8;
+    h.update([valid_flag]);
+    for lvl in book.bids.values() {
+        h.update(b"B");
+        h.update(lvl.price.raw_scaled().to_le_bytes());
+        h.update(lvl.qty.raw_scaled().to_le_bytes());
+    }
+    for lvl in book.asks.values() {
+        h.update(b"A");
+        h.update(lvl.price.raw_scaled().to_le_bytes());
+        h.update(lvl.qty.raw_scaled().to_le_bytes());
+    }
+}
