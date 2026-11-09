@@ -1,0 +1,505 @@
+use std::hint::black_box;
+use std::process::Command;
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::adapter::{VenueEvent, decode_record_payload};
+use crate::error::RecorderError;
+use crate::query::kraken_official_worked_example_json;
+use crate::reducer::{DualVenueReducer, OrderBook};
+use crate::tape::{TapeRecord, now_utc_ns};
+use crate::types::{BookLevel, Channel, Venue};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BenchEnvironment {
+    pub os: String,
+    pub arch: String,
+    pub cpu_logical_cores: usize,
+    pub rustc_version: String,
+    pub build_profile: &'static str,
+    pub crate_version: &'static str,
+    pub timestamp_utc_ns: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LatencyDistribution {
+    pub unit: &'static str,
+    pub sample_count: usize,
+    pub sample_batch_size: usize,
+    pub min_ns_per_event: u64,
+    pub p50_ns_per_event: u64,
+    pub p95_ns_per_event: u64,
+    pub p99_ns_per_event: u64,
+    pub max_ns_per_event: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BenchPhaseReport {
+    pub phase_name: &'static str,
+    pub description: &'static str,
+    pub runs: usize,
+    pub warmup_runs: usize,
+    pub events_per_run: usize,
+    pub total_measured_events: usize,
+    pub total_elapsed_ms: f64,
+    pub throughput_events_per_sec: f64,
+    pub latency: LatencyDistribution,
+    pub final_book_digest: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BenchmarkSuiteReport {
+    pub environment: BenchEnvironment,
+    pub fixture_sha256_prefix: String,
+    pub workload_mix: &'static str,
+    pub peak_rss_bytes: Option<u64>,
+    pub peak_rss_mib: Option<f64>,
+    pub full_parse_to_publish: BenchPhaseReport,
+    pub in_memory_book_mutation: BenchPhaseReport,
+}
+
+struct PreparedEvent {
+    record: TapeRecord,
+    preparsed: VenueEvent,
+}
+
+pub fn detect_environment() -> BenchEnvironment {
+    let rustc_version = Command::new("rustc")
+        .arg("--version")
+        .output()
+        .ok()
+        .and_then(|o| {
+            if o.status.success() {
+                Some(String::from_utf8_lossy(&o.stdout).trim().to_string())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| "rustc (unknown)".to_string());
+
+    let cpu_logical_cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+
+    let build_profile = if cfg!(debug_assertions) {
+        "debug (unoptimized)"
+    } else {
+        "release (--release)"
+    };
+
+    BenchEnvironment {
+        os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        cpu_logical_cores,
+        rustc_version,
+        build_profile,
+        crate_version: env!("CARGO_PKG_VERSION"),
+        timestamp_utc_ns: now_utc_ns(),
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn read_peak_rss_bytes() -> Option<u64> {
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        PageFaultCount: u32,
+        PeakWorkingSetSize: usize,
+        WorkingSetSize: usize,
+        QuotaPeakPagedPoolUsage: usize,
+        QuotaPagedPoolUsage: usize,
+        QuotaPeakNonPagedPoolUsage: usize,
+        QuotaNonPagedPoolUsage: usize,
+        PagefileUsage: usize,
+        PeakPagefileUsage: usize,
+    }
+
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn K32GetProcessMemoryInfo(
+            process: *mut core::ffi::c_void,
+            ppsmemcounters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+    }
+
+    let mut counters = ProcessMemoryCounters {
+        cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+        PageFaultCount: 0,
+        PeakWorkingSetSize: 0,
+        WorkingSetSize: 0,
+        QuotaPeakPagedPoolUsage: 0,
+        QuotaPagedPoolUsage: 0,
+        QuotaPeakNonPagedPoolUsage: 0,
+        QuotaNonPagedPoolUsage: 0,
+        PagefileUsage: 0,
+        PeakPagefileUsage: 0,
+    };
+
+    // SAFETY: GetCurrentProcess returns a pseudo-handle to the calling process and
+    // K32GetProcessMemoryInfo writes into our properly sized #[repr(C)] struct.
+    let ok = unsafe {
+        K32GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            &mut counters as *mut ProcessMemoryCounters,
+            counters.cb,
+        )
+    };
+    if ok != 0 {
+        Some(counters.PeakWorkingSetSize as u64)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn read_peak_rss_bytes() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            let kb: u64 = rest
+                .split_whitespace()
+                .next()
+                .and_then(|num| num.parse().ok())?;
+            return Some(kb * 1024);
+        }
+    }
+    None
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+pub fn read_peak_rss_bytes() -> Option<u64> {
+    None
+}
+
+fn percentile_sorted(sorted: &[u64], pct: usize) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let idx = ((sorted.len() - 1) * pct) / 100;
+    sorted[idx]
+}
+
+fn build_latency_distribution(
+    mut samples_ns_per_event: Vec<u64>,
+    sample_batch_size: usize,
+) -> LatencyDistribution {
+    samples_ns_per_event.sort_unstable();
+    let sample_count = samples_ns_per_event.len();
+    LatencyDistribution {
+        unit: "ns_per_event",
+        sample_count,
+        sample_batch_size,
+        min_ns_per_event: samples_ns_per_event.first().copied().unwrap_or(0),
+        p50_ns_per_event: percentile_sorted(&samples_ns_per_event, 50),
+        p95_ns_per_event: percentile_sorted(&samples_ns_per_event, 95),
+        p99_ns_per_event: percentile_sorted(&samples_ns_per_event, 99),
+        max_ns_per_event: samples_ns_per_event.last().copied().unwrap_or(0),
+    }
+}
+
+fn kraken_update_payload_with_top10_checksum(
+    book: &mut OrderBook,
+    bid_price: &str,
+    bid_qty: &str,
+    ask_price: &str,
+    ask_qty: &str,
+) -> Result<Vec<u8>, RecorderError> {
+    let pre_json = format!(
+        r#"{{"channel":"book","type":"update","data":[{{"symbol":"BTC/USD","bids":[{{"price":"{bid_price}","qty":"{bid_qty}"}}],"asks":[{{"price":"{ask_price}","qty":"{ask_qty}"}}],"checksum":0}}]}}"#
+    );
+    let evt = decode_record_payload(Venue::Kraken, Channel::KrakenBook, pre_json.as_bytes())?;
+    if let VenueEvent::KrakenBook { bids, asks, .. } = evt {
+        book.apply_side_updates(true, bids);
+        book.apply_side_updates(false, asks);
+    }
+    let crc = book.kraken_top10_crc32();
+    Ok(format!(
+        r#"{{"channel":"book","type":"update","data":[{{"symbol":"BTC/USD","bids":[{{"price":"{bid_price}","qty":"{bid_qty}"}}],"asks":[{{"price":"{ask_price}","qty":"{ask_qty}"}}],"checksum":{crc}}}]}}"#
+    )
+    .into_bytes())
+}
+
+fn build_seeded_workload(
+    events_per_run: usize,
+) -> Result<(DualVenueReducer, Vec<PreparedEvent>, String), RecorderError> {
+    let mut base_reducer = DualVenueReducer::new("BTC-USDT");
+
+    // Seed Binance initial snapshot (id 1000) + initial bridge (1001)
+    let binance_snap_bytes = br#"{"lastUpdateId":1000,"bids":[["45283.5","0.50000000"],["45283.0","1.20000000"],["45282.5","2.00000000"],["45282.0","3.10000000"],["45281.5","4.00000000"]],"asks":[["45285.2","0.40000000"],["45285.8","1.10000000"],["45286.4","2.20000000"],["45287.0","3.30000000"],["45287.5","4.40000000"]]}"#.to_vec();
+    let rec1 = TapeRecord {
+        raw_offset: 32,
+        next_offset: 200,
+        session_id: 1,
+        capture_ordinal: 1,
+        receipt_ns: 1_700_000_000_000_000_000,
+        venue_time_ns: None,
+        venue: Venue::Binance,
+        channel: Channel::BinanceSnapshot,
+        instrument: "BTC-USDT".into(),
+        raw_bytes: binance_snap_bytes,
+    };
+    let ev1 = decode_record_payload(rec1.venue, rec1.channel, &rec1.raw_bytes)?;
+    base_reducer.apply_event(&rec1, ev1);
+
+    let binance_bridge_bytes =
+        br#"{"E":1700000000010,"U":1001,"u":1001,"b":[["45283.6","0.75000000"]],"a":[["45285.1","0.35000000"]]}"#
+            .to_vec();
+    let rec2 = TapeRecord {
+        raw_offset: 200,
+        next_offset: 350,
+        session_id: 1,
+        capture_ordinal: 2,
+        receipt_ns: 1_700_000_000_001_000_000,
+        venue_time_ns: Some(1_700_000_000_010_000_000),
+        venue: Venue::Binance,
+        channel: Channel::BinanceDiff,
+        instrument: "BTC-USDT".into(),
+        raw_bytes: binance_bridge_bytes,
+    };
+    let ev2 = decode_record_payload(rec2.venue, rec2.channel, &rec2.raw_bytes)?;
+    base_reducer.apply_event(&rec2, ev2);
+
+    // Seed Kraken official 10x10 snapshot
+    let kraken_snap_bytes = kraken_official_worked_example_json();
+    let rec3 = TapeRecord {
+        raw_offset: 350,
+        next_offset: 900,
+        session_id: 1,
+        capture_ordinal: 3,
+        receipt_ns: 1_700_000_000_002_000_000,
+        venue_time_ns: None,
+        venue: Venue::Kraken,
+        channel: Channel::KrakenBook,
+        instrument: "BTC-USDT".into(),
+        raw_bytes: kraken_snap_bytes,
+    };
+    let ev3 = decode_record_payload(rec3.venue, rec3.channel, &rec3.raw_bytes)?;
+    base_reducer.apply_event(&rec3, ev3);
+
+    // Pre-generate deterministic continuous stream of valid alternating Binance diffs & Kraken updates
+    let mut shadow_kraken_book = base_reducer.kraken.book.clone();
+    let mut prepared = Vec::with_capacity(events_per_run);
+    let mut hasher = Sha256::new();
+    let mut next_b_uid = 1002u64;
+    let mut offset = 900u64;
+
+    for i in 0..events_per_run {
+        let ordinal = 4 + i as u64;
+        let receipt_ns = 1_700_000_000_003_000_000 + (i as u64) * 100_000;
+        let price_step = (i % 5) as u64;
+        let qty_frac = 1000_0000u64 + ((i % 97) as u64) * 10_000;
+        let qty_str = format!("0.{qty_frac:08}");
+
+        let (venue, channel, raw_bytes, venue_time_ns) = if i % 2 == 0 {
+            let bp = format!("45283.{}", 5 + price_step);
+            let ap = format!("45285.{}", 2 + price_step);
+            let uid = next_b_uid;
+            next_b_uid += 1;
+            let raw = format!(
+                r#"{{"E":1700000001000,"U":{uid},"u":{uid},"b":[["{bp}","{qty_str}"]],"a":[["{ap}","{qty_str}"]]}}"#
+            )
+            .into_bytes();
+            (
+                Venue::Binance,
+                Channel::BinanceDiff,
+                raw,
+                Some(1_700_000_001_000_000_000),
+            )
+        } else {
+            // Keep mutations strictly within valid top-10 range so Kraken checksum stays Valid
+            let bp = match i % 4 {
+                1 => "45283.5",
+                _ => "45283.4",
+            };
+            let ap = match i % 4 {
+                1 => "45285.2",
+                _ => "45286.4",
+            };
+            let raw = kraken_update_payload_with_top10_checksum(
+                &mut shadow_kraken_book,
+                bp,
+                &qty_str,
+                ap,
+                &qty_str,
+            )?;
+            (Venue::Kraken, Channel::KrakenBook, raw, None)
+        };
+
+        hasher.update(&raw_bytes);
+        let len = raw_bytes.len() as u64;
+        let record = TapeRecord {
+            raw_offset: offset,
+            next_offset: offset + 63 + len,
+            session_id: 1,
+            capture_ordinal: ordinal,
+            receipt_ns,
+            venue_time_ns,
+            venue,
+            channel,
+            instrument: "BTC-USDT".into(),
+            raw_bytes,
+        };
+        offset = record.next_offset;
+        let preparsed = decode_record_payload(record.venue, record.channel, &record.raw_bytes)?;
+        prepared.push(PreparedEvent { record, preparsed });
+    }
+
+    let full_hex = format!("{:x}", hasher.finalize());
+    Ok((base_reducer, prepared, full_hex[..16].to_string()))
+}
+
+pub fn run_benchmark_suite(
+    events_per_run: usize,
+    runs: usize,
+    warmup_runs: usize,
+) -> Result<BenchmarkSuiteReport, RecorderError> {
+    if events_per_run < 64 || runs == 0 {
+        return Err(RecorderError::InvalidArgument(
+            "bench requires events_per_run >= 64 and runs >= 1".into(),
+        ));
+    }
+
+    let env = detect_environment();
+    let (base_reducer, prepared, fixture_sha256_prefix) = build_seeded_workload(events_per_run)?;
+    let sample_batch_size = 64usize.min(events_per_run);
+
+    // Phase 1: Full parse-to-publish (JSON RawValue decode + fixed-point parse + BTreeMap reduce + top_of_book)
+    for _ in 0..warmup_runs {
+        let mut r = base_reducer.clone();
+        for item in &prepared {
+            let evt = decode_record_payload(
+                item.record.venue,
+                item.record.channel,
+                &item.record.raw_bytes,
+            )?;
+            r.apply_event(&item.record, evt);
+            black_box(r.binance.book.top_of_book());
+            black_box(r.kraken.book.top_of_book());
+        }
+    }
+
+    let mut full_samples = Vec::with_capacity((events_per_run / sample_batch_size) * runs + runs);
+    let mut full_total_ns = 0u128;
+    let mut final_full_digest = String::new();
+
+    for _ in 0..runs {
+        let mut r = base_reducer.clone();
+        let run_start = Instant::now();
+        for chunk in prepared.chunks(sample_batch_size) {
+            let t0 = Instant::now();
+            for item in chunk {
+                let evt = decode_record_payload(
+                    item.record.venue,
+                    item.record.channel,
+                    &item.record.raw_bytes,
+                )?;
+                r.apply_event(&item.record, evt);
+                black_box(r.binance.book.top_of_book());
+                black_box(r.kraken.book.top_of_book());
+            }
+            let ns = t0.elapsed().as_nanos();
+            full_samples.push((ns / chunk.len() as u128) as u64);
+        }
+        full_total_ns += run_start.elapsed().as_nanos();
+        final_full_digest = r.canonical_hash();
+    }
+
+    let total_measured_events = events_per_run * runs;
+    let full_elapsed_sec = full_total_ns as f64 / 1_000_000_000.0;
+    let full_parse_to_publish = BenchPhaseReport {
+        phase_name: "full_parse_to_publish",
+        description: "Decode RawValue JSON payload + FixedPoint parse + DualVenueReducer BTreeMap update + Kraken CRC32 + TopOfBook publish",
+        runs,
+        warmup_runs,
+        events_per_run,
+        total_measured_events,
+        total_elapsed_ms: full_total_ns as f64 / 1_000_000.0,
+        throughput_events_per_sec: (total_measured_events as f64) / full_elapsed_sec.max(1e-9),
+        latency: build_latency_distribution(full_samples, sample_batch_size),
+        final_book_digest: final_full_digest,
+    };
+
+    // Phase 2: Isolated in-memory BTreeMap mutation + Kraken CRC32 + TopOfBook (excludes JSON parsing)
+    for _ in 0..warmup_runs {
+        let mut r = base_reducer.clone();
+        for item in &prepared {
+            apply_preparsed_mutation(&mut r, &item.preparsed);
+            black_box(r.binance.book.top_of_book());
+            black_box(r.kraken.book.top_of_book());
+        }
+    }
+
+    let mut mut_samples = Vec::with_capacity((events_per_run / sample_batch_size) * runs + runs);
+    let mut mut_total_ns = 0u128;
+    let mut final_mut_digest = String::new();
+
+    for _ in 0..runs {
+        let mut r = base_reducer.clone();
+        let run_start = Instant::now();
+        for chunk in prepared.chunks(sample_batch_size) {
+            let t0 = Instant::now();
+            for item in chunk {
+                apply_preparsed_mutation(&mut r, &item.preparsed);
+                black_box(r.binance.book.top_of_book());
+                black_box(r.kraken.book.top_of_book());
+            }
+            let ns = t0.elapsed().as_nanos();
+            mut_samples.push((ns / chunk.len() as u128) as u64);
+        }
+        mut_total_ns += run_start.elapsed().as_nanos();
+        final_mut_digest = r.canonical_hash();
+    }
+
+    let mut_elapsed_sec = mut_total_ns as f64 / 1_000_000_000.0;
+    let in_memory_book_mutation = BenchPhaseReport {
+        phase_name: "in_memory_book_mutation",
+        description: "Pre-parsed FixedPoint BTreeMap apply_side_updates + Kraken top-10 CRC32 check + TopOfBook publish (no JSON parse/IO)",
+        runs,
+        warmup_runs,
+        events_per_run,
+        total_measured_events,
+        total_elapsed_ms: mut_total_ns as f64 / 1_000_000.0,
+        throughput_events_per_sec: (total_measured_events as f64) / mut_elapsed_sec.max(1e-9),
+        latency: build_latency_distribution(mut_samples, sample_batch_size),
+        final_book_digest: final_mut_digest,
+    };
+
+    let peak_rss_bytes = read_peak_rss_bytes();
+    let peak_rss_mib = peak_rss_bytes.map(|b| (b as f64) / (1024.0 * 1024.0));
+
+    Ok(BenchmarkSuiteReport {
+        environment: env,
+        fixture_sha256_prefix,
+        workload_mix: "50% Binance diff (2 levels) + 50% Kraken book update (2 levels + top-10 CRC32) on seeded dual book",
+        peak_rss_bytes,
+        peak_rss_mib,
+        full_parse_to_publish,
+        in_memory_book_mutation,
+    })
+}
+
+fn apply_preparsed_mutation(reducer: &mut DualVenueReducer, event: &VenueEvent) {
+    match event {
+        VenueEvent::BinanceDiff { bids, asks, .. } => {
+            apply_cloned_levels(&mut reducer.binance.book, bids, asks);
+        }
+        VenueEvent::KrakenBook { bids, asks, .. } => {
+            apply_cloned_levels(&mut reducer.kraken.book, bids, asks);
+            black_box(reducer.kraken.book.kraken_top10_crc32());
+        }
+        VenueEvent::BinanceSnapshot { bids, asks, .. } => {
+            reducer.binance.book.clear();
+            apply_cloned_levels(&mut reducer.binance.book, bids, asks);
+        }
+        VenueEvent::IngestionLoss { .. } => {}
+    }
+}
+
+fn apply_cloned_levels(book: &mut OrderBook, bids: &[BookLevel], asks: &[BookLevel]) {
+    book.apply_side_updates(true, bids.to_vec());
+    book.apply_side_updates(false, asks.to_vec());
+}

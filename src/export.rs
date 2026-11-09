@@ -1,0 +1,296 @@
+use std::path::Path;
+
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+use crate::adapter::decode_record_payload;
+use crate::error::RecorderError;
+use crate::reducer::{DualVenueReducer, OrderBook};
+use crate::tape::read_tape_from_offset;
+use crate::types::{BookValidity, Venue};
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportManifest<'a> {
+    schema_version: &'a str,
+    dataset_id: &'a str,
+    title: &'a str,
+    description: &'a str,
+    provenance: &'a str,
+    source: &'a str,
+    source_license: &'a str,
+    session: &'a str,
+    venue: &'a str,
+    instrument: ExportInstrument<'a>,
+    timestamp_precision: &'a str,
+    clock_basis: &'a str,
+    max_quote_age_ms: u64,
+    digest: ExportDigest,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportInstrument<'a> {
+    symbol: &'a str,
+    base_asset: &'a str,
+    quote_currency: &'a str,
+    units: &'a str,
+    multiplier: &'a str,
+    tick_size: &'a str,
+    lot_size: &'a str,
+}
+
+#[derive(Debug, Serialize)]
+struct ExportDigest {
+    algorithm: &'static str,
+    value: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkstationQuote {
+    quote_id: String,
+    venue: &'static str,
+    instrument: String,
+    bid_price: String,
+    bid_size: String,
+    ask_price: String,
+    ask_size: String,
+    event_time_ms: u64,
+    receipt_time_ms: u64,
+    ingestion_seq: u64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkstationLevel {
+    price: String,
+    size: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkstationL2Snapshot {
+    snapshot_id: String,
+    venue: &'static str,
+    instrument: String,
+    event_time_ms: u64,
+    receipt_time_ms: u64,
+    ingestion_seq: u64,
+    bids: Vec<WorkstationLevel>,
+    asks: Vec<WorkstationLevel>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExportSummary {
+    pub output_dir: String,
+    pub dataset_id: String,
+    pub quote_count: usize,
+    pub l2_snapshot_count: usize,
+    pub sha256_digest: String,
+}
+
+fn export_venue_name(venue: Venue) -> &'static str {
+    match venue {
+        Venue::Binance => "BINANCE_SPOT",
+        Venue::Kraken => "KRAKEN_SPOT",
+    }
+}
+
+fn format_book_l2(
+    book: &OrderBook,
+    depth_limit: usize,
+) -> (Vec<WorkstationLevel>, Vec<WorkstationLevel>) {
+    let bids = book
+        .bids
+        .values()
+        .take(depth_limit)
+        .map(|l| WorkstationLevel {
+            price: l.price.format_canonical(),
+            size: l.qty.format_canonical(),
+        })
+        .collect();
+    let asks = book
+        .asks
+        .values()
+        .take(depth_limit)
+        .map(|l| WorkstationLevel {
+            price: l.price.format_canonical(),
+            size: l.qty.format_canonical(),
+        })
+        .collect();
+    (bids, asks)
+}
+
+fn compute_workstation_digest(
+    orders: &str,
+    fills: &str,
+    quotes: &str,
+    market_trades: &str,
+    l2_snapshots: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    for (name, body) in [
+        ("orders.jsonl", orders),
+        ("fills.jsonl", fills),
+        ("quotes.jsonl", quotes),
+        ("market_trades.jsonl", market_trades),
+        ("l2_snapshots.jsonl", l2_snapshots),
+    ] {
+        let normalized = body.replace("\r\n", "\n");
+        hasher.update(format!("FILE:{name}\n").as_bytes());
+        hasher.update(normalized.as_bytes());
+        if !normalized.ends_with('\n') {
+            hasher.update(b"\n");
+        }
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+/// Exports valid reduced quotes and L2 book snapshots into Project A's execution-workstation fixture format.
+pub fn export_for_workstation(
+    tape_path: impl AsRef<Path>,
+    output_dir: impl AsRef<Path>,
+    dataset_id: &str,
+    instrument: &str,
+    max_quote_age_ms: u64,
+) -> Result<ExportSummary, RecorderError> {
+    let summary = read_tape_from_offset(tape_path, 0)?;
+    let mut reducer = DualVenueReducer::new(instrument);
+
+    let mut quotes_lines = Vec::new();
+    let mut l2_lines = Vec::new();
+    let mut q_idx = 0usize;
+    let mut l2_idx = 0usize;
+
+    for rec in &summary.records {
+        let event = decode_record_payload(rec.venue, rec.channel, &rec.raw_bytes)?;
+        reducer.apply_event(rec, event);
+
+        let receipt_ms = rec.receipt_ns / 1_000_000;
+        let event_ms = rec.venue_time_ns.map_or(receipt_ms, |ns| ns / 1_000_000);
+
+        let (book, valid, updated_ord) = match rec.venue {
+            Venue::Binance => (
+                &reducer.binance.book,
+                matches!(reducer.binance.validity, BookValidity::Valid),
+                reducer.binance.last_ordinal == Some(rec.capture_ordinal),
+            ),
+            Venue::Kraken => (
+                &reducer.kraken.book,
+                matches!(reducer.kraken.validity, BookValidity::Valid),
+                reducer.kraken.last_ordinal == Some(rec.capture_ordinal),
+            ),
+        };
+
+        if !valid || !updated_ord {
+            continue;
+        }
+
+        let top = book.top_of_book();
+        if let (Some(bp), Some(bq), Some(ap), Some(aq)) =
+            (top.bid_price, top.bid_qty, top.ask_price, top.ask_qty)
+        {
+            q_idx += 1;
+            let quote = WorkstationQuote {
+                quote_id: format!("MDR-Q-{q_idx:04}"),
+                venue: export_venue_name(rec.venue),
+                instrument: instrument.to_string(),
+                bid_price: bp.format_canonical(),
+                bid_size: bq.format_canonical(),
+                ask_price: ap.format_canonical(),
+                ask_size: aq.format_canonical(),
+                event_time_ms: event_ms,
+                receipt_time_ms: receipt_ms,
+                ingestion_seq: rec.capture_ordinal,
+            };
+            quotes_lines.push(serde_json::to_string(&quote)?);
+
+            l2_idx += 1;
+            let (bids, asks) = format_book_l2(book, 15);
+            let snap = WorkstationL2Snapshot {
+                snapshot_id: format!("MDR-L2-{l2_idx:04}"),
+                venue: export_venue_name(rec.venue),
+                instrument: instrument.to_string(),
+                event_time_ms: event_ms,
+                receipt_time_ms: receipt_ms,
+                ingestion_seq: rec.capture_ordinal,
+                bids,
+                asks,
+            };
+            l2_lines.push(serde_json::to_string(&snap)?);
+        }
+    }
+
+    let orders_str = String::new();
+    let fills_str = String::new();
+    let market_trades_str = String::new();
+    let quotes_str = if quotes_lines.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", quotes_lines.join("\n"))
+    };
+    let l2_str = if l2_lines.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", l2_lines.join("\n"))
+    };
+
+    let digest_value = compute_workstation_digest(
+        &orders_str,
+        &fills_str,
+        &quotes_str,
+        &market_trades_str,
+        &l2_str,
+    );
+
+    let (base_asset, quote_currency) = instrument.split_once('-').unwrap_or((instrument, "USD"));
+
+    let manifest = ExportManifest {
+        schema_version: "1.0",
+        dataset_id,
+        title: "Dual-Venue Market-Data Recorder Export",
+        description: "Deterministic Binance + Kraken top-of-book quotes and Level-2 snapshots replayed from append-only MDRTAPE1 tape (invalid/gapped states omitted).",
+        provenance: "RECORDED_CAPTURE",
+        source: "Exported by market-data-recorder (Project B) conforming to Project A COMPANION_CONTRACT.md",
+        source_license: "MIT",
+        session: &summary.sha256_prefix,
+        venue: "BINANCE_KRAKEN_DUAL",
+        instrument: ExportInstrument {
+            symbol: instrument,
+            base_asset,
+            quote_currency,
+            units: "BASE_UNITS",
+            multiplier: "1",
+            tick_size: "0.01",
+            lot_size: "0.0001",
+        },
+        timestamp_precision: "MILLISECOND",
+        clock_basis: "LOCAL_RECEIPT_UTC_MS",
+        max_quote_age_ms,
+        digest: ExportDigest {
+            algorithm: "SHA-256",
+            value: digest_value.clone(),
+        },
+    };
+
+    let out = output_dir.as_ref();
+    std::fs::create_dir_all(out)?;
+    std::fs::write(out.join("orders.jsonl"), orders_str)?;
+    std::fs::write(out.join("fills.jsonl"), fills_str)?;
+    std::fs::write(out.join("quotes.jsonl"), quotes_str)?;
+    std::fs::write(out.join("market_trades.jsonl"), market_trades_str)?;
+    std::fs::write(out.join("l2_snapshots.jsonl"), l2_str)?;
+    std::fs::write(
+        out.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest)?,
+    )?;
+
+    Ok(ExportSummary {
+        output_dir: out.display().to_string(),
+        dataset_id: dataset_id.to_string(),
+        quote_count: q_idx,
+        l2_snapshot_count: l2_idx,
+        sha256_digest: digest_value,
+    })
+}
