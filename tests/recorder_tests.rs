@@ -1,0 +1,738 @@
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::time::Duration;
+
+use sha2::{Digest, Sha256};
+
+use market_data_recorder::adapter::{VenueEvent, decode_record_payload};
+use market_data_recorder::capture::{InboundFrame, run_bounded_burst};
+use market_data_recorder::checkpoint::ReplayCheckpoint;
+use market_data_recorder::error::RecorderError;
+use market_data_recorder::export::export_for_workstation;
+use market_data_recorder::oracle::{SlowReferenceOracle, levels_match};
+use market_data_recorder::query::{
+    AsOfTarget, PASSIVE_QUEUE_NON_CLAIM, SpreadStatus, evaluate_as_of,
+    kraken_official_worked_example_json, replay_tape,
+};
+use market_data_recorder::reducer::{DualVenueReducer, OrderBook};
+use market_data_recorder::tape::{TAPE_MAGIC, TapeRecord, TapeWriter, read_tape_from_offset};
+use market_data_recorder::types::{
+    BookValidity, CLOCK_SAMPLING_POLICY, Channel, FixedPoint, InvalidReason, Venue,
+    kraken_checksum_token,
+};
+
+fn mk_record(
+    ordinal: u64,
+    offset: u64,
+    receipt_ns: u64,
+    venue: Venue,
+    channel: Channel,
+    raw: &[u8],
+) -> TapeRecord {
+    TapeRecord {
+        raw_offset: offset,
+        next_offset: offset + 64 + raw.len() as u64,
+        session_id: 1,
+        capture_ordinal: ordinal,
+        receipt_ns,
+        venue_time_ns: None,
+        venue,
+        channel,
+        instrument: "BTC-USDT".into(),
+        raw_bytes: raw.to_vec(),
+    }
+}
+
+fn kraken_book_json_with_valid_crc(
+    book_state: &mut OrderBook,
+    msg_type: &str,
+    bids: &[(&str, &str)],
+    asks: &[(&str, &str)],
+) -> Vec<u8> {
+    let bids_json: Vec<String> = bids
+        .iter()
+        .map(|(p, q)| format!(r#"{{"price":"{p}","qty":"{q}"}}"#))
+        .collect();
+    let asks_json: Vec<String> = asks
+        .iter()
+        .map(|(p, q)| format!(r#"{{"price":"{p}","qty":"{q}"}}"#))
+        .collect();
+
+    if msg_type == "snapshot" {
+        book_state.clear();
+    }
+    let pre = format!(
+        r#"{{"channel":"book","type":"{msg_type}","data":[{{"symbol":"BTC/USD","bids":[{}],"asks":[{}],"checksum":0}}]}}"#,
+        bids_json.join(","),
+        asks_json.join(",")
+    );
+    let parsed = decode_record_payload(Venue::Kraken, Channel::KrakenBook, pre.as_bytes()).unwrap();
+    if let VenueEvent::KrakenBook { bids, asks, .. } = parsed {
+        book_state.apply_side_updates(true, bids);
+        book_state.apply_side_updates(false, asks);
+    }
+    let crc = book_state.kraken_top10_crc32();
+    format!(
+        r#"{{"channel":"book","type":"{msg_type}","data":[{{"symbol":"BTC/USD","bids":[{}],"asks":[{}],"checksum":{crc}}}]}}"#,
+        bids_json.join(","),
+        asks_json.join(",")
+    )
+    .into_bytes()
+}
+
+#[test]
+fn fixed_point_and_kraken_token_normalization() {
+    let p = FixedPoint::parse("45285.20").unwrap();
+    assert_eq!(p.format_canonical(), "45285.2");
+    assert!(FixedPoint::parse("0.00000000").unwrap().is_zero());
+    assert!(matches!(
+        FixedPoint::parse("-1.5"),
+        Err(RecorderError::InvalidDecimal(_))
+    ));
+    assert!(matches!(
+        FixedPoint::parse("1.123456789"),
+        Err(RecorderError::InvalidDecimal(_))
+    ));
+    assert_eq!(kraken_checksum_token("45285.2"), "452852");
+    assert_eq!(kraken_checksum_token("0.00100000"), "100000");
+    assert_eq!(kraken_checksum_token("0.0000"), "0");
+}
+
+#[test]
+fn kraken_official_worked_example_post_message_check_and_tamper_failure() {
+    let mut reducer = DualVenueReducer::new("BTC-USDT");
+
+    // 1. Official worked example yields CRC32 = 3310070434
+    let snap_bytes = kraken_official_worked_example_json();
+    let rec1 = mk_record(
+        1,
+        32,
+        1_000_000,
+        Venue::Kraken,
+        Channel::KrakenBook,
+        &snap_bytes,
+    );
+    let ev1 = decode_record_payload(rec1.venue, rec1.channel, &rec1.raw_bytes).unwrap();
+    reducer.apply_event(&rec1, ev1);
+
+    assert_eq!(reducer.kraken.validity, BookValidity::Valid);
+    assert_eq!(reducer.kraken.last_checksum, Some(3310070434));
+    assert_eq!(reducer.kraken.book.kraken_top10_crc32(), 3310070434);
+
+    // 2. Apply incremental update mutating BOTH bids and asks with checksum computed AFTER both apply
+    let mut shadow = reducer.kraken.book.clone();
+    let update_bytes = kraken_book_json_with_valid_crc(
+        &mut shadow,
+        "update",
+        &[("45283.5", "0.25000000")],
+        &[("45285.2", "0.00200000")],
+    );
+    let rec2 = mk_record(
+        2,
+        500,
+        2_000_000,
+        Venue::Kraken,
+        Channel::KrakenBook,
+        &update_bytes,
+    );
+    let ev2 = decode_record_payload(rec2.venue, rec2.channel, &rec2.raw_bytes).unwrap();
+    reducer.apply_event(&rec2, ev2);
+    assert_eq!(reducer.kraken.validity, BookValidity::Valid);
+
+    // 3. Perturb a top-10 level with wrong checksum -> must trigger ChecksumMismatch
+    let bad_bytes = br#"{"channel":"book","type":"update","data":[{"symbol":"BTC/USD","bids":[{"price":"45283.5","qty":"9.99990000"}],"asks":[],"checksum":123456789}]}"#;
+    let rec3 = mk_record(
+        3,
+        800,
+        3_000_000,
+        Venue::Kraken,
+        Channel::KrakenBook,
+        bad_bytes,
+    );
+    let ev3 = decode_record_payload(rec3.venue, rec3.channel, &rec3.raw_bytes).unwrap();
+    reducer.apply_event(&rec3, ev3);
+    assert!(matches!(
+        reducer.kraken.validity,
+        BookValidity::Invalid {
+            reason: InvalidReason::ChecksumMismatch {
+                expected: 123456789,
+                ..
+            },
+            ..
+        }
+    ));
+
+    // 4. Fresh valid snapshot restores Kraken forward cleanly while preserving Incident history
+    let restore_bytes = kraken_official_worked_example_json();
+    let rec4 = mk_record(
+        4,
+        1200,
+        4_000_000,
+        Venue::Kraken,
+        Channel::KrakenBook,
+        &restore_bytes,
+    );
+    let ev4 = decode_record_payload(rec4.venue, rec4.channel, &rec4.raw_bytes).unwrap();
+    reducer.apply_event(&rec4, ev4);
+    assert_eq!(reducer.kraken.validity, BookValidity::Valid);
+    assert_eq!(reducer.incidents.len(), 1);
+    assert_eq!(reducer.incidents[0].detected_ordinal, 3);
+    assert_eq!(reducer.incidents[0].restored_ordinal, Some(4));
+
+    // 5. Mutate 11th bid level (below top-10 cutoff 45276.6) with original CRC32 -> still Valid!
+    let deep_level_bytes = br#"{"channel":"book","type":"update","data":[{"symbol":"BTC/USD","bids":[{"price":"45200.0","qty":"10.00000000"}],"asks":[],"checksum":3310070434}]}"#;
+    let rec5 = mk_record(
+        5,
+        1600,
+        5_000_000,
+        Venue::Kraken,
+        Channel::KrakenBook,
+        deep_level_bytes,
+    );
+    let ev5 = decode_record_payload(rec5.venue, rec5.channel, &rec5.raw_bytes).unwrap();
+    reducer.apply_event(&rec5, ev5);
+    assert_eq!(reducer.kraken.validity, BookValidity::Valid);
+}
+
+#[test]
+fn binance_buffered_bridge_repeat_gap_and_snapshot_restore() {
+    let mut reducer = DualVenueReducer::new("BTC-USDT");
+
+    // Diff [99, 101] arrives BEFORE snapshot 100
+    let diff_bridge = br#"{"E":1001,"U":99,"u":101,"b":[["45283.5","1.20000000"]],"a":[["45285.2","0.80000000"]]}"#;
+    let r1 = mk_record(
+        1,
+        32,
+        10_000_000,
+        Venue::Binance,
+        Channel::BinanceDiff,
+        diff_bridge,
+    );
+    let e1 = decode_record_payload(r1.venue, r1.channel, &r1.raw_bytes).unwrap();
+    reducer.apply_event(&r1, e1);
+    assert!(matches!(
+        reducer.binance.validity,
+        BookValidity::Invalid {
+            reason: InvalidReason::Uninitialized,
+            ..
+        }
+    ));
+
+    // Snapshot lastUpdateId = 100 absorbs buffered [99, 101] -> Valid at 101
+    let snap_100 = br#"{"lastUpdateId":100,"bids":[["45282.0","1.00000000"]],"asks":[["45286.0","1.00000000"]]}"#;
+    let r2 = mk_record(
+        2,
+        200,
+        20_000_000,
+        Venue::Binance,
+        Channel::BinanceSnapshot,
+        snap_100,
+    );
+    let e2 = decode_record_payload(r2.venue, r2.channel, &r2.raw_bytes).unwrap();
+    reducer.apply_event(&r2, e2);
+    assert_eq!(reducer.binance.validity, BookValidity::Valid);
+    assert_eq!(reducer.binance.last_update_id, Some(101));
+
+    // Repeat [100, 101] ignored idempotently without corrupting state
+    let repeat_101 = br#"{"E":1002,"U":100,"u":101,"b":[["45283.5","999.00000000"]],"a":[]}"#;
+    let r3 = mk_record(
+        3,
+        400,
+        30_000_000,
+        Venue::Binance,
+        Channel::BinanceDiff,
+        repeat_101,
+    );
+    let e3 = decode_record_payload(r3.venue, r3.channel, &r3.raw_bytes).unwrap();
+    reducer.apply_event(&r3, e3);
+    assert_eq!(reducer.binance.duplicates_ignored, 1);
+    assert_eq!(
+        reducer.binance.book.top_of_book().bid_qty,
+        Some(FixedPoint::parse("1.20000000").unwrap())
+    );
+
+    // [103, 103] exposes missing 102 -> SequenceGap
+    let gap_103 = br#"{"E":1003,"U":103,"u":103,"b":[["45284.0","1.00000000"]],"a":[]}"#;
+    let r4 = mk_record(
+        4,
+        600,
+        40_000_000,
+        Venue::Binance,
+        Channel::BinanceDiff,
+        gap_103,
+    );
+    let e4 = decode_record_payload(r4.venue, r4.channel, &r4.raw_bytes).unwrap();
+    reducer.apply_event(&r4, e4);
+    assert!(matches!(
+        reducer.binance.validity,
+        BookValidity::Invalid {
+            reason: InvalidReason::SequenceGap {
+                expected_next: 102,
+                got_first: 103
+            },
+            ..
+        }
+    ));
+
+    // Snapshot 200 alone remains Invalid until bridging diff arrives
+    let snap_200 = br#"{"lastUpdateId":200,"bids":[["45284.5","2.00000000"]],"asks":[["45285.5","2.00000000"]]}"#;
+    let r5 = mk_record(
+        5,
+        800,
+        50_000_000,
+        Venue::Binance,
+        Channel::BinanceSnapshot,
+        snap_200,
+    );
+    let e5 = decode_record_payload(r5.venue, r5.channel, &r5.raw_bytes).unwrap();
+    reducer.apply_event(&r5, e5);
+    assert!(matches!(
+        reducer.binance.validity,
+        BookValidity::Invalid { .. }
+    ));
+
+    // Bridging update [200, 202] restores Binance forward
+    let bridge_202 = br#"{"E":1004,"U":200,"u":202,"b":[["45284.6","1.50000000"]],"a":[]}"#;
+    let r6 = mk_record(
+        6,
+        1000,
+        60_000_000,
+        Venue::Binance,
+        Channel::BinanceDiff,
+        bridge_202,
+    );
+    let e6 = decode_record_payload(r6.venue, r6.channel, &r6.raw_bytes).unwrap();
+    reducer.apply_event(&r6, e6);
+    assert_eq!(reducer.binance.validity, BookValidity::Valid);
+    assert_eq!(reducer.binance.last_update_id, Some(202));
+    assert_eq!(reducer.incidents.len(), 1);
+    assert_eq!(reducer.incidents[0].detected_ordinal, 4);
+    assert_eq!(reducer.incidents[0].restored_ordinal, Some(6));
+}
+
+#[test]
+fn per_venue_isolation_and_stale_apparent_spread_labeled_unusable() {
+    let mut reducer = DualVenueReducer::new("BTC-USDT");
+
+    // Seed valid Kraken book at t=0ms with best ask 45285.2
+    let k_snap = kraken_official_worked_example_json();
+    let r1 = mk_record(
+        1,
+        32,
+        1_000_000_000,
+        Venue::Kraken,
+        Channel::KrakenBook,
+        &k_snap,
+    );
+    let e1 = decode_record_payload(r1.venue, r1.channel, &r1.raw_bytes).unwrap();
+    reducer.apply_event(&r1, e1);
+
+    // Seed Binance snapshot & bridge at t=0ms
+    let b_snap = br#"{"lastUpdateId":10,"bids":[["45283.0","1.0"]],"asks":[["45285.0","1.0"]]}"#;
+    let r2 = mk_record(
+        2,
+        500,
+        1_000_000_000,
+        Venue::Binance,
+        Channel::BinanceSnapshot,
+        b_snap,
+    );
+    let e2 = decode_record_payload(r2.venue, r2.channel, &r2.raw_bytes).unwrap();
+    reducer.apply_event(&r2, e2);
+
+    // 2500ms later Binance updates bid to 45295.0 (crossing Kraken's stale ask 45285.2 by +9.8!)
+    let b_diff = br#"{"E":3500,"U":11,"u":11,"b":[["45295.0","0.5"]],"a":[["45296.0","0.5"]]}"#;
+    let r3 = mk_record(
+        3,
+        700,
+        3_500_000_000,
+        Venue::Binance,
+        Channel::BinanceDiff,
+        b_diff,
+    );
+    let e3 = decode_record_payload(r3.venue, r3.channel, &r3.raw_bytes).unwrap();
+    reducer.apply_event(&r3, e3);
+
+    // At threshold 500ms: Binance is fresh/valid, Kraken is Valid individually (2500ms old -> stale for cross-venue check)
+    let report = evaluate_as_of(&reducer, "receipt_ns=3500ms", 3_500_000_000, 500);
+    assert!(report.binance.usable);
+    assert!(!report.kraken.usable);
+    assert!(report.kraken.stale);
+    assert_eq!(report.kraken.age_ms, Some(2500));
+    assert!(report.apparent_cross_venue_edge.is_some());
+    assert!(report.usable_cross_venue_edge.is_none());
+    assert!(matches!(
+        report.spread_status,
+        SpreadStatus::Unusable { .. }
+    ));
+    assert!(!PASSIVE_QUEUE_NON_CLAIM.is_empty());
+    assert!(!CLOCK_SAMPLING_POLICY.is_empty());
+}
+
+#[test]
+fn tape_restart_torn_tail_corrupt_interior_and_checkpoint_mismatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let tape = dir.path().join("test.tape");
+    let manifest = dir.path().join("manifest.json");
+    let ckpt_path = dir.path().join("ckpt.json");
+
+    // Session 1: write 2 valid records (with identical receipt_ns -> distinguished by ordinal!)
+    let mut w1 = TapeWriter::open_or_create(&tape, &manifest).unwrap();
+    let s1 = w1.session_id();
+    let rec1 = w1
+        .append(
+            Venue::Binance,
+            Channel::BinanceSnapshot,
+            "BTC-USDT",
+            1_700_000_000_000_000_000,
+            None,
+            br#"{"lastUpdateId":100,"bids":[["45283.5","1.0"]],"asks":[["45285.2","1.0"]]}"#,
+        )
+        .unwrap();
+    let rec2 = w1
+        .append(
+            Venue::Kraken,
+            Channel::KrakenBook,
+            "BTC-USDT",
+            1_700_000_000_000_000_000, // exact same wall clock as rec1
+            None,
+            &kraken_official_worked_example_json(),
+        )
+        .unwrap();
+    w1.flush().unwrap();
+    drop(w1);
+
+    assert_eq!(rec1.capture_ordinal, 1);
+    assert_eq!(rec2.capture_ordinal, 2);
+
+    // Save v1 checkpoint after session 1
+    let (pre_out, _, _, _) =
+        replay_tape(&tape, "BTC-USDT", None, Some(&ckpt_path), None, 1000).unwrap();
+    assert_eq!(pre_out.records_replayed, 2);
+
+    // Simulate torn final record at EOF (valid 4-byte body_len=0x48=72 followed by partial body)
+    {
+        let mut f = OpenOptions::new().append(true).open(&tape).unwrap();
+        f.write_all(&[0x48, 0x00, 0x00, 0x00, 0x11, 0x22, 0x33])
+            .unwrap();
+        f.sync_all().unwrap();
+    }
+
+    let summary_torn = read_tape_from_offset(&tape, 0).unwrap();
+    assert_eq!(summary_torn.records.len(), 2);
+    assert_eq!(summary_torn.torn_tail_bytes, 7);
+
+    // Session 2 reopens tape -> truncates torn bytes cleanly, increments session_id, appends ordinal 3
+    let mut w2 = TapeWriter::open_or_create(&tape, &manifest).unwrap();
+    let s2 = w2.session_id();
+    assert!(s2 > s1);
+    assert_eq!(w2.recovered_torn_bytes(), 7);
+    let rec3 = w2
+        .append(
+            Venue::Binance,
+            Channel::BinanceDiff,
+            "BTC-USDT",
+            1_700_000_000_100_000_000,
+            None,
+            br#"{"E":100,"U":101,"u":101,"b":[["45283.6","2.0"]],"a":[]}"#,
+        )
+        .unwrap();
+    assert_eq!(rec3.capture_ordinal, 3);
+    assert_eq!(rec3.session_id, s2);
+    w2.flush().unwrap();
+    drop(w2);
+
+    // Full replay vs checkpoint-resumed replay must yield identical canonical hash
+    let (full_out, _, _, _) = replay_tape(&tape, "BTC-USDT", None, None, None, 1000).unwrap();
+    let (ckpt_out, _, _, _) =
+        replay_tape(&tape, "BTC-USDT", Some(&ckpt_path), None, None, 1000).unwrap();
+    assert_eq!(full_out.records_replayed, 3);
+    assert_eq!(ckpt_out.records_replayed, 1);
+    assert_eq!(full_out.canonical_hash, ckpt_out.canonical_hash);
+
+    // Checkpoint version mismatch check
+    let mut bad_ckpt = ReplayCheckpoint::load_checked(&ckpt_path).unwrap();
+    bad_ckpt.checkpoint_version = 99;
+    let bad_ckpt_path = dir.path().join("ckpt_v99.json");
+    bad_ckpt.save_atomic(&bad_ckpt_path).unwrap();
+    assert!(matches!(
+        ReplayCheckpoint::load_checked(&bad_ckpt_path),
+        Err(RecorderError::CheckpointVersionMismatch {
+            expected: 1,
+            found: 99
+        })
+    ));
+
+    // Bad magic header fails loudly
+    let bad_magic = dir.path().join("bad_magic.tape");
+    std::fs::write(&bad_magic, b"NOT_MDRTAPE1_HEADER_00000000000000").unwrap();
+    assert_ne!(&std::fs::read(&bad_magic).unwrap()[..8], TAPE_MAGIC);
+    assert!(matches!(
+        read_tape_from_offset(&bad_magic, 0),
+        Err(RecorderError::InvalidTapeMagic)
+    ));
+
+    // Historical as-of query at ordinal 1 vs full replay ordinal 3 shows monotonic ordering
+    let (_asof_out, asof_1, _, _) = replay_tape(
+        &tape,
+        "BTC-USDT",
+        None,
+        None,
+        Some(AsOfTarget::Ordinal(1)),
+        1000,
+    )
+    .unwrap();
+    assert_eq!(asof_1.target_ordinal_reached, 1);
+    assert!(asof_1.binance.usable);
+    assert!(!asof_1.kraken.usable);
+
+    // Corrupt interior record byte -> must fail explicitly with CorruptInteriorRecord
+    let mut bytes = std::fs::read(&tape).unwrap();
+    bytes[72] ^= 0x55;
+    std::fs::write(&tape, bytes).unwrap();
+    assert!(matches!(
+        read_tape_from_offset(&tape, 0),
+        Err(RecorderError::CorruptInteriorRecord { .. })
+    ));
+}
+
+#[test]
+fn seeded_oracle_equivalence_and_zero_qty_delete_and_determinism() {
+    let mut reducer = DualVenueReducer::new("BTC-USDT");
+    let mut replay_again = DualVenueReducer::new("BTC-USDT");
+    let mut oracle = SlowReferenceOracle::default();
+
+    // Seed initial valid snapshots
+    let b_snap = br#"{"lastUpdateId":1000,"bids":[["45283.5","1.00000000"],["45282.0","2.00000000"]],"asks":[["45285.2","1.00000000"],["45286.0","2.00000000"]]}"#;
+    let r0 = mk_record(
+        1,
+        32,
+        1_000_000,
+        Venue::Binance,
+        Channel::BinanceSnapshot,
+        b_snap,
+    );
+    let k_snap = kraken_official_worked_example_json();
+    let r1 = mk_record(
+        2,
+        200,
+        2_000_000,
+        Venue::Kraken,
+        Channel::KrakenBook,
+        &k_snap,
+    );
+
+    for r in [&r0, &r1] {
+        let e_prod = decode_record_payload(r.venue, r.channel, &r.raw_bytes).unwrap();
+        let e_re = decode_record_payload(r.venue, r.channel, &r.raw_bytes).unwrap();
+        let e_ora = decode_record_payload(r.venue, r.channel, &r.raw_bytes).unwrap();
+        reducer.apply_event(r, e_prod);
+        replay_again.apply_event(r, e_re);
+        oracle.apply(e_ora);
+    }
+    let mut kraken_oracle_book = reducer.kraken.book.clone();
+
+    // 60 seeded deterministic legal updates including zero-qty deletions and level replacements
+    let mut seed: u64 = 0x5eed_cafe_1234_5678;
+    let mut b_uid = 1001u64;
+    let mut ordinal = 3u64;
+    let mut offset = 600u64;
+
+    for step in 0..60 {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let ts = ordinal * 1_000_000;
+
+        let rec = if step % 2 == 0 {
+            let bp = format!("4528{}.{}", 1 + (seed % 3), (seed >> 8) % 9);
+            let ap = format!("4528{}.{}", 5 + (seed % 3), (seed >> 12) % 9);
+            // Every 5th Binance diff explicitly sets qty=0 to test level deletion
+            let bq = if step % 10 == 0 {
+                "0.00000000".to_string()
+            } else {
+                format!("0.{:08}", 10_000_000 + ((seed >> 16) % 9_000_000))
+            };
+            let aq = format!("0.{:08}", 10_000_000 + ((seed >> 24) % 9_000_000));
+            let uid = b_uid;
+            b_uid += 1;
+            let raw = format!(
+                r#"{{"E":{ts},"U":{uid},"u":{uid},"b":[["{bp}","{bq}"]],"a":[["{ap}","{aq}"]]}}"#
+            )
+            .into_bytes();
+            mk_record(
+                ordinal,
+                offset,
+                ts,
+                Venue::Binance,
+                Channel::BinanceDiff,
+                &raw,
+            )
+        } else {
+            let bq = if step % 9 == 0 {
+                "0.00000000".to_string()
+            } else {
+                format!("0.{:08}", 5_000_000 + ((seed >> 20) % 5_000_000))
+            };
+            let aq = format!("0.{:08}", 5_000_000 + ((seed >> 28) % 5_000_000));
+            let raw = kraken_book_json_with_valid_crc(
+                &mut kraken_oracle_book,
+                "update",
+                &[("45282.1", &bq)],
+                &[("45289.6", &aq)],
+            );
+            mk_record(
+                ordinal,
+                offset,
+                ts,
+                Venue::Kraken,
+                Channel::KrakenBook,
+                &raw,
+            )
+        };
+
+        ordinal += 1;
+        offset = rec.next_offset;
+
+        let ep = decode_record_payload(rec.venue, rec.channel, &rec.raw_bytes).unwrap();
+        let er = decode_record_payload(rec.venue, rec.channel, &rec.raw_bytes).unwrap();
+        let eo = decode_record_payload(rec.venue, rec.channel, &rec.raw_bytes).unwrap();
+        reducer.apply_event(&rec, ep);
+        replay_again.apply_event(&rec, er);
+        oracle.apply(eo);
+
+        let (pb_bids, pb_asks) = reducer.binance.book.to_vec_pair();
+        let (pk_bids, pk_asks) = reducer.kraken.book.to_vec_pair();
+        assert!(levels_match(&pb_bids, &oracle.binance.bids));
+        assert!(levels_match(&pb_asks, &oracle.binance.asks));
+        assert!(levels_match(&pk_bids, &oracle.kraken.bids));
+        assert!(levels_match(&pk_asks, &oracle.kraken.asks));
+        assert_eq!(
+            reducer.canonical_books_digest(),
+            oracle.canonical_books_digest()
+        );
+        assert_eq!(reducer.canonical_hash(), replay_again.canonical_hash());
+    }
+
+    // Explicit check that zero-qty deletes removed keys instead of leaving 0-qty zombies
+    assert!(reducer.binance.book.bids.values().all(|l| !l.qty.is_zero()));
+    assert!(reducer.kraken.book.bids.values().all(|l| !l.qty.is_zero()));
+}
+
+#[tokio::test]
+async fn bounded_tokio_queue_drained_vs_overflow_loss_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let frames: Vec<InboundFrame> = (0..25u64)
+        .map(|i| {
+            InboundFrame::with_receipt_ns(
+                Venue::Binance,
+                Channel::BinanceDiff,
+                "BTC-USDT",
+                1_700_000_000_000_000_000 + i * 1_000_000,
+                None,
+                format!(
+                    r#"{{"E":1000,"U":{},"u":{},"b":[["45283.5","1.0"]],"a":[]}}"#,
+                    100 + i,
+                    100 + i
+                )
+                .into_bytes(),
+            )
+        })
+        .collect();
+
+    // Case 1: Drained (capacity >= burst, no artificial slowness)
+    let drained_tape = dir.path().join("drained.tape");
+    let drained_manifest = dir.path().join("drained.json");
+    let drained_stats =
+        run_bounded_burst(&drained_tape, &drained_manifest, 32, frames.clone(), None)
+            .await
+            .unwrap();
+    assert_eq!(drained_stats.dropped_frames, 0);
+    assert_eq!(drained_stats.persisted_loss_markers, 0);
+    assert_eq!(drained_stats.persisted_frames, 25);
+
+    // Case 2: Slow consumer + tiny bounded capacity (2) -> Lost explicitly surfaced on tape & in replay
+    let lost_tape = dir.path().join("lost.tape");
+    let lost_manifest = dir.path().join("lost.json");
+    let lost_stats = run_bounded_burst(
+        &lost_tape,
+        &lost_manifest,
+        2,
+        frames,
+        Some(Duration::from_millis(6)),
+    )
+    .await
+    .unwrap();
+    assert!(lost_stats.dropped_frames > 0);
+    assert!(lost_stats.persisted_loss_markers >= 1);
+
+    let summary = read_tape_from_offset(&lost_tape, 0).unwrap();
+    assert!(
+        summary
+            .records
+            .iter()
+            .any(|r| r.channel == Channel::IngestionLoss)
+    );
+
+    let (replay_out, _, _, _) =
+        replay_tape(&lost_tape, "BTC-USDT", None, None, None, 1000).unwrap();
+    assert!(replay_out.incidents.iter().any(|inc| {
+        matches!(inc.reason, InvalidReason::IngestionOverflow { dropped_count, .. } if dropped_count > 0)
+    }));
+}
+
+#[test]
+fn workstation_export_generates_verified_companion_digest() {
+    let dir = tempfile::tempdir().unwrap();
+    let tape = dir.path().join("exp.tape");
+    let manifest = dir.path().join("exp.manifest.json");
+    let export_out = dir.path().join("export");
+
+    let mut w = TapeWriter::open_or_create(&tape, &manifest).unwrap();
+    w.append(
+        Venue::Binance,
+        Channel::BinanceSnapshot,
+        "BTC-USDT",
+        1_730_000_000_000_000_000,
+        None,
+        br#"{"lastUpdateId":50,"bids":[["45283.5","1.0"]],"asks":[["45285.2","1.0"]]}"#,
+    )
+    .unwrap();
+    w.append(
+        Venue::Kraken,
+        Channel::KrakenBook,
+        "BTC-USDT",
+        1_730_000_000_005_000_000,
+        None,
+        &kraken_official_worked_example_json(),
+    )
+    .unwrap();
+    w.flush().unwrap();
+    drop(w);
+
+    let summary =
+        export_for_workstation(&tape, &export_out, "mdr-test-v1", "BTC-USDT", 1000).unwrap();
+    assert_eq!(summary.quote_count, 2);
+    assert_eq!(summary.l2_snapshot_count, 2);
+
+    // Recompute Project A digest independently to prove exact compatibility
+    let mut h = Sha256::new();
+    for name in [
+        "orders.jsonl",
+        "fills.jsonl",
+        "quotes.jsonl",
+        "market_trades.jsonl",
+        "l2_snapshots.jsonl",
+    ] {
+        let raw = std::fs::read_to_string(export_out.join(name)).unwrap();
+        let norm = raw.replace("\r\n", "\n");
+        h.update(format!("FILE:{name}\n").as_bytes());
+        h.update(norm.as_bytes());
+        if !norm.ends_with('\n') {
+            h.update(b"\n");
+        }
+    }
+    let expected = format!("{:x}", h.finalize());
+    assert_eq!(summary.sha256_digest, expected);
+}
