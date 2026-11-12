@@ -29,9 +29,9 @@ impl SlowReferenceBook {
             }
         }
         if is_bid {
-            target.sort_by(|a, b| b.price.cmp(&a.price));
+            target.sort_by_key(|a| std::cmp::Reverse(a.price));
         } else {
-            target.sort_by(|a, b| a.price.cmp(&b.price));
+            target.sort_by_key(|a| a.price);
         }
     }
 
