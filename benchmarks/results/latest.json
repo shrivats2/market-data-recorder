@@ -1,0 +1,57 @@
+{
+  "environment": {
+    "os": "windows",
+    "arch": "x86_64",
+    "cpu_logical_cores": 16,
+    "rustc_version": "rustc 1.89.0 (29483883e 2025-08-04)",
+    "build_profile": "release (--release)",
+    "crate_version": "0.1.0",
+    "timestamp_utc_ns": 1796062028274470400
+  },
+  "fixture_sha256_prefix": "07feacee4da7ff03",
+  "workload_mix": "50% Binance diff (2 levels) + 50% Kraken book update (2 levels + top-10 CRC32) on seeded dual book",
+  "peak_rss_bytes": 13099008,
+  "peak_rss_mib": 12.4921875,
+  "full_parse_to_publish": {
+    "phase_name": "full_parse_to_publish",
+    "description": "Decode RawValue JSON payload + FixedPoint parse + DualVenueReducer BTreeMap update + Kraken CRC32 + TopOfBook publish",
+    "runs": 7,
+    "warmup_runs": 2,
+    "events_per_run": 10000,
+    "total_measured_events": 70000,
+    "total_elapsed_ms": 207.0163,
+    "throughput_events_per_sec": 338137.62491166155,
+    "latency": {
+      "unit": "ns_per_event",
+      "sample_count": 1099,
+      "sample_batch_size": 64,
+      "min_ns_per_event": 2865,
+      "p50_ns_per_event": 2929,
+      "p95_ns_per_event": 3026,
+      "p99_ns_per_event": 3701,
+      "max_ns_per_event": 5150
+    },
+    "final_book_digest": "5b96e10f27adc46b83546c91c9bd02a86a9c87633f73f25f578730eb446cb80f"
+  },
+  "in_memory_book_mutation": {
+    "phase_name": "in_memory_book_mutation",
+    "description": "Pre-parsed FixedPoint BTreeMap apply_side_updates + Kraken top-10 CRC32 check + TopOfBook publish (no JSON parse/IO)",
+    "runs": 7,
+    "warmup_runs": 2,
+    "events_per_run": 10000,
+    "total_measured_events": 70000,
+    "total_elapsed_ms": 150.1588,
+    "throughput_events_per_sec": 466173.14469748025,
+    "latency": {
+      "unit": "ns_per_event",
+      "sample_count": 1099,
+      "sample_batch_size": 64,
+      "min_ns_per_event": 1950,
+      "p50_ns_per_event": 2104,
+      "p95_ns_per_event": 2248,
+      "p99_ns_per_event": 3512,
+      "max_ns_per_event": 4195
+    },
+    "final_book_digest": "5b96e10f27adc46b83546c91c9bd02a86a9c87633f73f25f578730eb446cb80f"
+  }
+}

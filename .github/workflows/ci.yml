@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy lints
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run full locked test suite
+        run: cargo test --locked --all-targets
+      - name: Execute release demo suite
+        run: cargo run --locked --release -- demo
+      - name: Verify release benchmark builds and executes
+        run: cargo run --locked --release -- bench --events 2000 --runs 3 --warmup 1
