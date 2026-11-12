@@ -535,10 +535,9 @@ fn seeded_oracle_equivalence_and_zero_qty_delete_and_determinism() {
     // 60 seeded deterministic legal updates including zero-qty deletions and level replacements
     let mut seed: u64 = 0x5eed_cafe_1234_5678;
     let mut b_uid = 1001u64;
-    let mut ordinal = 3u64;
     let mut offset = 600u64;
 
-    for step in 0..60 {
+    for (step, ordinal) in (0..60).zip(3u64..) {
         seed = seed
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
@@ -591,7 +590,6 @@ fn seeded_oracle_equivalence_and_zero_qty_delete_and_determinism() {
             )
         };
 
-        ordinal += 1;
         offset = rec.next_offset;
 
         let ep = decode_record_payload(rec.venue, rec.channel, &rec.raw_bytes).unwrap();
