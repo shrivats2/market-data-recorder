@@ -2,7 +2,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use crate::error::RecorderError;
-use crate::types::{BookLevel, Channel, FixedPoint, Venue};
+use crate::types::{BookLevel, Channel, CompactToken, FixedPoint, Venue};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VenueEvent {
@@ -23,6 +23,13 @@ pub enum VenueEvent {
         bids: Vec<BookLevel>,
         asks: Vec<BookLevel>,
         checksum: u32,
+    },
+    MarketTrade {
+        trade_id: String,
+        price: FixedPoint,
+        qty: FixedPoint,
+        aggressor_sell: bool,
+        event_time_ms: u64,
     },
     IngestionLoss {
         dropped_count: u64,
@@ -56,6 +63,22 @@ struct RawBinanceDiff<'a> {
 }
 
 #[derive(Debug, Deserialize)]
+struct RawBinanceTrade<'a> {
+    #[serde(rename = "t")]
+    trade_id: u64,
+    #[serde(rename = "T")]
+    trade_time_ms: Option<u64>,
+    #[serde(rename = "E")]
+    event_time_ms: Option<u64>,
+    #[serde(borrow, rename = "p")]
+    price: &'a RawValue,
+    #[serde(borrow, rename = "q")]
+    qty: &'a RawValue,
+    #[serde(rename = "m")]
+    is_buyer_maker: bool,
+}
+
+#[derive(Debug, Deserialize)]
 struct RawKrakenEnvelope<'a> {
     channel: String,
     #[serde(rename = "type")]
@@ -82,13 +105,35 @@ struct RawKrakenLevel<'a> {
 }
 
 #[derive(Debug, Deserialize)]
+struct RawKrakenTradeEnvelope<'a> {
+    channel: String,
+    #[serde(borrow)]
+    data: Vec<RawKrakenTradeItem<'a>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawKrakenTradeItem<'a> {
+    #[serde(borrow)]
+    price: &'a RawValue,
+    #[serde(borrow)]
+    qty: &'a RawValue,
+    side: String,
+    trade_id: u64,
+    timestamp_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
 struct RawIngestionLoss {
     dropped_count: u64,
     first_ordinal: u64,
     last_ordinal: u64,
 }
 
-fn extract_token(raw: &RawValue, venue: &'static str) -> Result<String, RecorderError> {
+#[inline]
+fn extract_token_slice<'a>(
+    raw: &'a RawValue,
+    venue: &'static str,
+) -> Result<&'a str, RecorderError> {
     let s = raw.get().trim();
     let unquoted = if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
         &s[1..s.len() - 1]
@@ -101,7 +146,7 @@ fn extract_token(raw: &RawValue, venue: &'static str) -> Result<String, Recorder
             message: "empty decimal token".into(),
         });
     }
-    Ok(unquoted.to_string())
+    Ok(unquoted)
 }
 
 fn parse_pair_levels(
@@ -110,10 +155,12 @@ fn parse_pair_levels(
 ) -> Result<Vec<BookLevel>, RecorderError> {
     let mut out = Vec::with_capacity(raw_levels.len());
     for pair in raw_levels {
-        let price_token = extract_token(pair[0], venue)?;
-        let qty_token = extract_token(pair[1], venue)?;
-        let price = FixedPoint::parse(&price_token)?;
-        let qty = FixedPoint::parse(&qty_token)?;
+        let p_slice = extract_token_slice(pair[0], venue)?;
+        let q_slice = extract_token_slice(pair[1], venue)?;
+        let price_token = CompactToken::from_str_token(p_slice)?;
+        let qty_token = CompactToken::from_str_token(q_slice)?;
+        let price = FixedPoint::parse(p_slice)?;
+        let qty = FixedPoint::parse(q_slice)?;
         out.push(BookLevel {
             price,
             price_token,
@@ -127,10 +174,12 @@ fn parse_pair_levels(
 fn parse_kraken_levels(raw_levels: &[RawKrakenLevel<'_>]) -> Result<Vec<BookLevel>, RecorderError> {
     let mut out = Vec::with_capacity(raw_levels.len());
     for lvl in raw_levels {
-        let price_token = extract_token(lvl.price, "kraken")?;
-        let qty_token = extract_token(lvl.qty, "kraken")?;
-        let price = FixedPoint::parse(&price_token)?;
-        let qty = FixedPoint::parse(&qty_token)?;
+        let p_slice = extract_token_slice(lvl.price, "kraken")?;
+        let q_slice = extract_token_slice(lvl.qty, "kraken")?;
+        let price_token = CompactToken::from_str_token(p_slice)?;
+        let qty_token = CompactToken::from_str_token(q_slice)?;
+        let price = FixedPoint::parse(p_slice)?;
+        let qty = FixedPoint::parse(q_slice)?;
         out.push(BookLevel {
             price,
             price_token,
@@ -182,6 +231,22 @@ pub fn decode_record_payload(
                 asks: parse_pair_levels(&parsed.a, "binance")?,
             })
         }
+        (Venue::Binance, Channel::BinanceTrade) => {
+            let parsed: RawBinanceTrade<'_> =
+                serde_json::from_slice(raw_bytes).map_err(|e| RecorderError::AdapterParse {
+                    venue: "binance",
+                    message: e.to_string(),
+                })?;
+            let price = FixedPoint::parse(extract_token_slice(parsed.price, "binance")?)?;
+            let qty = FixedPoint::parse(extract_token_slice(parsed.qty, "binance")?)?;
+            Ok(VenueEvent::MarketTrade {
+                trade_id: format!("BN-TRD-{}", parsed.trade_id),
+                price,
+                qty,
+                aggressor_sell: parsed.is_buyer_maker,
+                event_time_ms: parsed.trade_time_ms.or(parsed.event_time_ms).unwrap_or(0),
+            })
+        }
         (Venue::Kraken, Channel::KrakenBook) => {
             let parsed: RawKrakenEnvelope<'_> =
                 serde_json::from_slice(raw_bytes).map_err(|e| RecorderError::AdapterParse {
@@ -216,6 +281,35 @@ pub fn decode_record_payload(
                 bids: parse_kraken_levels(data.bids.as_deref().unwrap_or(&[]))?,
                 asks: parse_kraken_levels(data.asks.as_deref().unwrap_or(&[]))?,
                 checksum: data.checksum,
+            })
+        }
+        (Venue::Kraken, Channel::KrakenTrade) => {
+            let parsed: RawKrakenTradeEnvelope<'_> =
+                serde_json::from_slice(raw_bytes).map_err(|e| RecorderError::AdapterParse {
+                    venue: "kraken",
+                    message: e.to_string(),
+                })?;
+            if parsed.channel != "trade" {
+                return Err(RecorderError::AdapterParse {
+                    venue: "kraken",
+                    message: format!("unexpected channel '{}'", parsed.channel),
+                });
+            }
+            let data = parsed
+                .data
+                .first()
+                .ok_or_else(|| RecorderError::AdapterParse {
+                    venue: "kraken",
+                    message: "missing trade item".into(),
+                })?;
+            let price = FixedPoint::parse(extract_token_slice(data.price, "kraken")?)?;
+            let qty = FixedPoint::parse(extract_token_slice(data.qty, "kraken")?)?;
+            Ok(VenueEvent::MarketTrade {
+                trade_id: format!("KR-TRD-{}", data.trade_id),
+                price,
+                qty,
+                aggressor_sell: data.side == "sell",
+                event_time_ms: data.timestamp_ms.unwrap_or(0),
             })
         }
         (_, Channel::IngestionLoss) => {

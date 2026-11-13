@@ -13,6 +13,8 @@ pub struct VenueBookCheckpoint {
     pub asks: Vec<BookLevel>,
     pub validity: BookValidity,
     pub last_update_id: Option<u64>,
+    #[serde(default)]
+    pub awaiting_bridge_for_snapshot: Option<u64>,
     pub last_checksum: Option<u32>,
     pub last_receipt_ns: Option<u64>,
     pub last_ordinal: Option<u64>,

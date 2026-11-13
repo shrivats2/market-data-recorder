@@ -8,7 +8,7 @@ use crate::checkpoint::{CHECKPOINT_VERSION, ReplayCheckpoint, VenueBookCheckpoin
 use crate::tape::TapeRecord;
 use crate::types::{
     BookLevel, BookValidity, FixedPoint, Incident, InvalidReason, TopOfBook, Venue,
-    kraken_checksum_token,
+    hash_kraken_token,
 };
 
 const MAX_BINANCE_BUFFER: usize = 4096;
@@ -38,8 +38,8 @@ impl OrderBook {
         self.asks.clear();
     }
 
-    pub fn apply_side_updates(&mut self, is_bid: bool, levels: Vec<BookLevel>) {
-        for lvl in levels {
+    pub fn apply_side_slice(&mut self, is_bid: bool, levels: &[BookLevel]) {
+        for &lvl in levels {
             if lvl.qty.is_zero() {
                 if is_bid {
                     self.bids.remove(&Reverse(lvl.price));
@@ -54,6 +54,10 @@ impl OrderBook {
         }
     }
 
+    pub fn apply_side_updates(&mut self, is_bid: bool, levels: Vec<BookLevel>) {
+        self.apply_side_slice(is_bid, &levels);
+    }
+
     pub fn top_of_book(&self) -> TopOfBook {
         let best_bid = self.bids.values().next();
         let best_ask = self.asks.values().next();
@@ -65,24 +69,24 @@ impl OrderBook {
         }
     }
 
-    /// Kraken WebSocket v2 CRC32 over top 10 asks (low->high) + top 10 bids (high->low).
+    /// Zero-allocation Kraken WebSocket v2 CRC32 over top 10 asks (low->high) + top 10 bids (high->low).
     pub fn kraken_top10_crc32(&self) -> u32 {
-        let mut payload = String::with_capacity(320);
+        let mut hasher = crc32fast::Hasher::new();
         for lvl in self.asks.values().take(10) {
-            payload.push_str(&kraken_checksum_token(&lvl.price_token));
-            payload.push_str(&kraken_checksum_token(&lvl.qty_token));
+            hash_kraken_token(&mut hasher, lvl.price_token.as_bytes());
+            hash_kraken_token(&mut hasher, lvl.qty_token.as_bytes());
         }
         for lvl in self.bids.values().take(10) {
-            payload.push_str(&kraken_checksum_token(&lvl.price_token));
-            payload.push_str(&kraken_checksum_token(&lvl.qty_token));
+            hash_kraken_token(&mut hasher, lvl.price_token.as_bytes());
+            hash_kraken_token(&mut hasher, lvl.qty_token.as_bytes());
         }
-        crc32fast::hash(payload.as_bytes())
+        hasher.finalize()
     }
 
     pub fn to_vec_pair(&self) -> (Vec<BookLevel>, Vec<BookLevel>) {
         (
-            self.bids.values().cloned().collect(),
-            self.asks.values().cloned().collect(),
+            self.bids.values().copied().collect(),
+            self.asks.values().copied().collect(),
         )
     }
 
@@ -213,6 +217,7 @@ impl DualVenueReducer {
         r.binance.book = OrderBook::from_vecs(ckpt.binance.bids, ckpt.binance.asks);
         r.binance.validity = ckpt.binance.validity;
         r.binance.last_update_id = ckpt.binance.last_update_id;
+        r.binance.awaiting_bridge_for_snapshot = ckpt.binance.awaiting_bridge_for_snapshot;
         r.binance.last_receipt_ns = ckpt.binance.last_receipt_ns;
         r.binance.last_ordinal = ckpt.binance.last_ordinal;
         r.binance.duplicates_ignored = ckpt.binance.duplicates_ignored;
@@ -250,6 +255,7 @@ impl DualVenueReducer {
                 asks: b_asks,
                 validity: self.binance.validity.clone(),
                 last_update_id: self.binance.last_update_id,
+                awaiting_bridge_for_snapshot: self.binance.awaiting_bridge_for_snapshot,
                 last_checksum: None,
                 last_receipt_ns: self.binance.last_receipt_ns,
                 last_ordinal: self.binance.last_ordinal,
@@ -260,6 +266,7 @@ impl DualVenueReducer {
                 asks: k_asks,
                 validity: self.kraken.validity.clone(),
                 last_update_id: None,
+                awaiting_bridge_for_snapshot: None,
                 last_checksum: self.kraken.last_checksum,
                 last_receipt_ns: self.kraken.last_receipt_ns,
                 last_ordinal: self.kraken.last_ordinal,
@@ -300,6 +307,7 @@ impl DualVenueReducer {
             } => {
                 self.apply_kraken_book(record, is_snapshot, bids, asks, checksum);
             }
+            VenueEvent::MarketTrade { .. } => {}
             VenueEvent::IngestionLoss {
                 dropped_count,
                 first_ordinal,
@@ -310,8 +318,10 @@ impl DualVenueReducer {
                     first_ordinal,
                     last_ordinal,
                 };
-                self.mark_binance_invalid(record, reason.clone());
-                self.mark_kraken_invalid(record, reason);
+                match record.venue {
+                    Venue::Binance => self.mark_binance_invalid(record, reason),
+                    Venue::Kraken => self.mark_kraken_invalid(record, reason),
+                }
             }
         }
     }

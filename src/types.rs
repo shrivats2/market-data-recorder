@@ -1,15 +1,17 @@
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::de::{Error as DeError, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::RecorderError;
 
 /// Fixed-point scaling factor: 10^8 (8 fractional digits, satoshi precision).
 pub const FIXED_SCALE: i64 = 100_000_000;
 pub const FIXED_DECIMALS: usize = 8;
+pub const COMPACT_TOKEN_CAP: usize = 32;
 
 /// Explicit declaration of where the local receipt clock is sampled on capture.
-pub const CLOCK_SAMPLING_POLICY: &str = "Sampled via SystemTime::now() UTC nanoseconds at ingress frame receipt prior to bounded mpsc channel enqueue; total cross-restart observation order uses persisted monotonic capture_ordinal.";
+pub const CLOCK_SAMPLING_POLICY: &str = "Sampled via SystemTime::now() UTC nanoseconds at ingress frame receipt prior to per-venue bounded mpsc channel enqueue; total cross-restart observation order uses persisted monotonic capture_ordinal.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[repr(u8)]
@@ -48,6 +50,8 @@ pub enum Channel {
     BinanceDiff = 2,
     KrakenBook = 3,
     IngestionLoss = 4,
+    BinanceTrade = 5,
+    KrakenTrade = 6,
 }
 
 impl Channel {
@@ -57,13 +61,86 @@ impl Channel {
             2 => Some(Self::BinanceDiff),
             3 => Some(Self::KrakenBook),
             4 => Some(Self::IngestionLoss),
+            5 => Some(Self::BinanceTrade),
+            6 => Some(Self::KrakenTrade),
             _ => None,
         }
     }
 }
 
+/// Stack-allocated ASCII decimal token preserving original exchange string formatting
+/// without heap allocation per level update.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CompactToken {
+    len: u8,
+    buf: [u8; COMPACT_TOKEN_CAP],
+}
+
+impl CompactToken {
+    pub fn from_str_token(raw: &str) -> Result<Self, RecorderError> {
+        let bytes = raw.as_bytes();
+        if bytes.is_empty() || bytes.len() > COMPACT_TOKEN_CAP || !bytes.is_ascii() {
+            return Err(RecorderError::InvalidDecimal(format!(
+                "token '{raw}' must be 1..={COMPACT_TOKEN_CAP} ASCII bytes"
+            )));
+        }
+        let mut buf = [0u8; COMPACT_TOKEN_CAP];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        Ok(Self {
+            len: bytes.len() as u8,
+            buf,
+        })
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.buf[..usize::from(self.len)]
+    }
+
+    pub fn as_str(&self) -> &str {
+        // SAFETY: validated ASCII on construction in from_str_token
+        std::str::from_utf8(self.as_bytes()).unwrap_or("")
+    }
+}
+
+impl fmt::Debug for CompactToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", self.as_str())
+    }
+}
+
+impl fmt::Display for CompactToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for CompactToken {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for CompactToken {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct CompactTokenVisitor;
+        impl<'de> Visitor<'de> for CompactTokenVisitor {
+            type Value = CompactToken;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(
+                    f,
+                    "ASCII decimal token string (<= {COMPACT_TOKEN_CAP} bytes)"
+                )
+            }
+            fn visit_str<E: DeError>(self, v: &str) -> Result<Self::Value, E> {
+                CompactToken::from_str_token(v).map_err(DeError::custom)
+            }
+        }
+        deserializer.deserialize_str(CompactTokenVisitor)
+    }
+}
+
 /// Fixed-point non-negative decimal integer scaled by 10^8.
-/// Prevents floating-point representation drift in price ordering, zero checks, and spreads.
+/// Zero-allocation byte parser prevents floating-point drift and heap churn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct FixedPoint(pub i64);
 
@@ -100,17 +177,20 @@ impl FixedPoint {
             )));
         }
 
-        let int_val: i128 = if int_part.is_empty() {
-            0
-        } else {
-            int_part
-                .parse::<i128>()
-                .map_err(|_| RecorderError::DecimalOverflow(raw.to_string()))?
-        };
-        let frac_padded = format!("{frac_part:0<width$}", width = FIXED_DECIMALS);
-        let frac_val: i128 = frac_padded
-            .parse::<i128>()
-            .map_err(|_| RecorderError::DecimalOverflow(raw.to_string()))?;
+        let mut int_val: i128 = 0;
+        for &b in int_part.as_bytes() {
+            int_val = int_val
+                .checked_mul(10)
+                .and_then(|v| v.checked_add(i128::from(b - b'0')))
+                .ok_or_else(|| RecorderError::DecimalOverflow(raw.to_string()))?;
+        }
+
+        let mut frac_val: i128 = 0;
+        for &b in frac_part.as_bytes() {
+            frac_val = frac_val * 10 + i128::from(b - b'0');
+        }
+        let trailing_zeros = FIXED_DECIMALS - frac_part.len();
+        frac_val *= 10_i128.pow(trailing_zeros as u32);
 
         let scaled = int_val
             .checked_mul(i128::from(FIXED_SCALE))
@@ -150,18 +230,49 @@ impl fmt::Display for FixedPoint {
     }
 }
 
-/// Book level stored in memory: pairs fixed-point quantity with preserved original decimal token
-/// required by Kraken's top-10 CRC32 checksum specification.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Copyable stack-resident book level pairing fixed-point integers with preserved
+/// decimal tokens required by Kraken's top-10 CRC32 checksum specification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BookLevel {
     pub price: FixedPoint,
-    pub price_token: String,
+    pub price_token: CompactToken,
     pub qty: FixedPoint,
-    pub qty_token: String,
+    pub qty_token: CompactToken,
 }
 
-/// Normalizes a decimal token per Kraken WebSocket v2 book-checksum spec:
-/// strip '.', strip leading '0's, fallback to "0" if empty.
+/// Streams normalized Kraken checksum token bytes into a CRC32 hasher with zero heap allocations:
+/// strips '.' and leading '0's, emitting b"0" if all digits are zero.
+pub fn hash_kraken_token(hasher: &mut crc32fast::Hasher, raw: &[u8]) {
+    let mut stack = [0u8; COMPACT_TOKEN_CAP];
+    let mut pos = 0usize;
+    let mut leading_zero = true;
+
+    for &b in raw {
+        if b == b'.' {
+            continue;
+        }
+        if leading_zero && b == b'0' {
+            continue;
+        }
+        leading_zero = false;
+        if pos < stack.len() {
+            stack[pos] = b;
+            pos += 1;
+        } else {
+            hasher.update(&stack[..pos]);
+            stack[0] = b;
+            pos = 1;
+        }
+    }
+
+    if pos > 0 {
+        hasher.update(&stack[..pos]);
+    } else {
+        hasher.update(b"0");
+    }
+}
+
+/// Normalizes a decimal token per Kraken WebSocket v2 book-checksum spec into a String.
 pub fn kraken_checksum_token(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -225,7 +336,7 @@ pub struct Incident {
     pub restored_raw_offset: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TopOfBook {
     pub bid_price: Option<FixedPoint>,
     pub bid_qty: Option<FixedPoint>,

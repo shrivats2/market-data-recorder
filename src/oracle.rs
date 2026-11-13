@@ -172,10 +172,22 @@ impl SlowReferenceOracle {
                     self.kraken.valid = false;
                 }
             }
+            VenueEvent::MarketTrade { .. } => {}
             VenueEvent::IngestionLoss { .. } => {
                 self.binance.valid = false;
                 self.kraken.valid = false;
             }
+        }
+    }
+
+    pub fn apply_for_venue(&mut self, venue: Venue, event: VenueEvent) {
+        if let VenueEvent::IngestionLoss { .. } = event {
+            match venue {
+                Venue::Binance => self.binance.valid = false,
+                Venue::Kraken => self.kraken.valid = false,
+            }
+        } else {
+            self.apply(event);
         }
     }
 
@@ -202,16 +214,16 @@ impl SlowReferenceOracle {
 }
 
 fn compute_slow_kraken_crc32(book: &SlowReferenceBook) -> u32 {
-    let mut s = String::new();
+    let mut hasher = crc32fast::Hasher::new();
     for lvl in book.asks.iter().take(10) {
-        s.push_str(&crate::types::kraken_checksum_token(&lvl.price_token));
-        s.push_str(&crate::types::kraken_checksum_token(&lvl.qty_token));
+        crate::types::hash_kraken_token(&mut hasher, lvl.price_token.as_bytes());
+        crate::types::hash_kraken_token(&mut hasher, lvl.qty_token.as_bytes());
     }
     for lvl in book.bids.iter().take(10) {
-        s.push_str(&crate::types::kraken_checksum_token(&lvl.price_token));
-        s.push_str(&crate::types::kraken_checksum_token(&lvl.qty_token));
+        crate::types::hash_kraken_token(&mut hasher, lvl.price_token.as_bytes());
+        crate::types::hash_kraken_token(&mut hasher, lvl.qty_token.as_bytes());
     }
-    crc32fast::hash(s.as_bytes())
+    hasher.finalize()
 }
 
 pub fn levels_match(a: &[BookLevel], b: &[BookLevel]) -> bool {
