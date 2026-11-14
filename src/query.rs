@@ -6,7 +6,7 @@ use crate::adapter::decode_record_payload;
 use crate::checkpoint::ReplayCheckpoint;
 use crate::error::RecorderError;
 use crate::reducer::{BinanceBookState, DualVenueReducer, KrakenBookState};
-use crate::tape::{TapeRecord, read_tape_from_offset};
+use crate::tape::TapeStream;
 use crate::types::{BookValidity, FIXED_SCALE, Incident, InvalidReason, TopOfBook, Venue};
 
 pub const DEFAULT_STALENESS_THRESHOLD_MS: u64 = 1_000;
@@ -269,7 +269,7 @@ pub fn replay_tape(
     save_checkpoint_path: Option<&Path>,
     stop_at: Option<AsOfTarget>,
     staleness_threshold_ms: u64,
-) -> Result<(ReplayOutcome, AsOfReport, DualVenueReducer, Vec<TapeRecord>), RecorderError> {
+) -> Result<(ReplayOutcome, AsOfReport, DualVenueReducer), RecorderError> {
     let (mut reducer, start_offset, ckpt_label) = match checkpoint_path {
         Some(path) => {
             let ckpt = ReplayCheckpoint::load_checked(path)?;
@@ -300,9 +300,10 @@ pub fn replay_tape(
         None => (DualVenueReducer::new(instrument), 0, None),
     };
 
-    let summary = read_tape_from_offset(&tape_path, start_offset)?;
-    let mut applied = Vec::new();
-    for rec in &summary.records {
+    let mut stream = TapeStream::open(&tape_path, start_offset)?;
+    let mut records_replayed = 0usize;
+    for item in &mut stream {
+        let rec = item?;
         if let Some(target) = stop_at {
             match target {
                 AsOfTarget::Ordinal(max_ord) if rec.capture_ordinal > max_ord => break,
@@ -311,9 +312,10 @@ pub fn replay_tape(
             }
         }
         let event = decode_record_payload(rec.venue, rec.channel, &rec.raw_bytes)?;
-        reducer.apply_event(rec, event);
-        applied.push(rec.clone());
+        reducer.apply_event(&rec, event);
+        records_replayed += 1;
     }
+    let stats = stream.finish_stats();
 
     if let Some(save_path) = save_checkpoint_path {
         if stop_at.is_some() {
@@ -321,8 +323,8 @@ pub fn replay_tape(
                 "cannot combine --save-checkpoint with bounded --as-of replay".into(),
             ));
         }
-        let offset = if applied.is_empty() {
-            summary.durable_end_offset
+        let offset = if records_replayed == 0 {
+            stats.durable_end_offset
         } else {
             reducer.last_raw_offset
         };
@@ -340,9 +342,9 @@ pub fn replay_tape(
     let outcome = ReplayOutcome {
         tape_path: tape_path.as_ref().display().to_string(),
         checkpoint_used: ckpt_label,
-        records_replayed: applied.len(),
-        torn_tail_bytes: summary.torn_tail_bytes,
-        tape_sha256_prefix: summary.sha256_prefix,
+        records_replayed,
+        torn_tail_bytes: stats.torn_tail_bytes,
+        tape_sha256_prefix: stats.sha256_prefix,
         last_capture_ordinal: reducer.last_capture_ordinal,
         last_raw_offset: reducer.last_raw_offset,
         canonical_hash: reducer.canonical_hash(),
@@ -351,7 +353,7 @@ pub fn replay_tape(
         incidents: reducer.incidents.clone(),
     };
 
-    Ok((outcome, as_of, reducer, applied))
+    Ok((outcome, as_of, reducer))
 }
 
 pub fn build_incident_report(

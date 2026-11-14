@@ -1,12 +1,13 @@
+use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::adapter::decode_record_payload;
+use crate::adapter::{VenueEvent, decode_record_payload};
 use crate::error::RecorderError;
 use crate::reducer::{DualVenueReducer, OrderBook};
-use crate::tape::read_tape_from_offset;
+use crate::tape::TapeStream;
 use crate::types::{BookValidity, Venue};
 
 #[derive(Debug, Serialize)]
@@ -63,6 +64,20 @@ struct WorkstationQuote {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct WorkstationMarketTrade {
+    trade_id: String,
+    venue: &'static str,
+    instrument: String,
+    price: String,
+    quantity: String,
+    aggressor_side: &'static str,
+    event_time_ms: u64,
+    receipt_time_ms: u64,
+    ingestion_seq: u64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct WorkstationLevel {
     price: String,
     size: String,
@@ -86,6 +101,7 @@ pub struct ExportSummary {
     pub output_dir: String,
     pub dataset_id: String,
     pub quote_count: usize,
+    pub trade_count: usize,
     pub l2_snapshot_count: usize,
     pub sha256_digest: String,
 }
@@ -122,21 +138,16 @@ fn format_book_l2(
     (bids, asks)
 }
 
-fn compute_workstation_digest(
-    orders: &str,
-    fills: &str,
-    quotes: &str,
-    market_trades: &str,
-    l2_snapshots: &str,
-) -> String {
+fn compute_workstation_digest_from_files(dir: &Path) -> Result<String, RecorderError> {
     let mut hasher = Sha256::new();
-    for (name, body) in [
-        ("orders.jsonl", orders),
-        ("fills.jsonl", fills),
-        ("quotes.jsonl", quotes),
-        ("market_trades.jsonl", market_trades),
-        ("l2_snapshots.jsonl", l2_snapshots),
+    for name in [
+        "orders.jsonl",
+        "fills.jsonl",
+        "quotes.jsonl",
+        "market_trades.jsonl",
+        "l2_snapshots.jsonl",
     ] {
+        let body = std::fs::read_to_string(dir.join(name))?;
         let normalized = body.replace("\r\n", "\n");
         hasher.update(format!("FILE:{name}\n").as_bytes());
         hasher.update(normalized.as_bytes());
@@ -144,10 +155,11 @@ fn compute_workstation_digest(
             hasher.update(b"\n");
         }
     }
-    format!("{:x}", hasher.finalize())
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
-/// Exports valid reduced quotes and L2 book snapshots into Project A's execution-workstation fixture format.
+/// Streams a raw tape in O(1) memory and exports valid quotes, L2 snapshots, and public trades
+/// matching Project A's execution-workstation JSONL + SHA-256 contract.
 pub fn export_for_workstation(
     tape_path: impl AsRef<Path>,
     output_dir: impl AsRef<Path>,
@@ -155,20 +167,60 @@ pub fn export_for_workstation(
     instrument: &str,
     max_quote_age_ms: u64,
 ) -> Result<ExportSummary, RecorderError> {
-    let summary = read_tape_from_offset(tape_path, 0)?;
+    let out = output_dir.as_ref();
+    std::fs::create_dir_all(out)?;
+    std::fs::write(out.join("orders.jsonl"), "")?;
+    std::fs::write(out.join("fills.jsonl"), "")?;
+
+    let mut quotes_writer = BufWriter::new(std::fs::File::create(out.join("quotes.jsonl"))?);
+    let mut trades_writer = BufWriter::new(std::fs::File::create(out.join("market_trades.jsonl"))?);
+    let mut l2_writer = BufWriter::new(std::fs::File::create(out.join("l2_snapshots.jsonl"))?);
+
+    let mut stream = TapeStream::open(tape_path, 0)?;
     let mut reducer = DualVenueReducer::new(instrument);
 
-    let mut quotes_lines = Vec::new();
-    let mut l2_lines = Vec::new();
     let mut q_idx = 0usize;
+    let mut t_idx = 0usize;
     let mut l2_idx = 0usize;
 
-    for rec in &summary.records {
+    for item in &mut stream {
+        let rec = item?;
         let event = decode_record_payload(rec.venue, rec.channel, &rec.raw_bytes)?;
-        reducer.apply_event(rec, event);
 
         let receipt_ms = rec.receipt_ns / 1_000_000;
         let event_ms = rec.venue_time_ns.map_or(receipt_ms, |ns| ns / 1_000_000);
+
+        if let VenueEvent::MarketTrade {
+            trade_id,
+            price,
+            qty,
+            aggressor_sell,
+            event_time_ms,
+        } = &event
+        {
+            t_idx += 1;
+            let tr = WorkstationMarketTrade {
+                trade_id: trade_id.clone(),
+                venue: export_venue_name(rec.venue),
+                instrument: instrument.to_string(),
+                price: price.format_canonical(),
+                quantity: qty.format_canonical(),
+                aggressor_side: if *aggressor_sell { "SELL" } else { "BUY" },
+                event_time_ms: if *event_time_ms > 0 {
+                    *event_time_ms
+                } else {
+                    event_ms
+                },
+                receipt_time_ms: receipt_ms,
+                ingestion_seq: rec.capture_ordinal,
+            };
+            serde_json::to_writer(&mut trades_writer, &tr)?;
+            trades_writer.write_all(b"\n")?;
+            reducer.apply_event(&rec, event);
+            continue;
+        }
+
+        reducer.apply_event(&rec, event);
 
         let (book, valid, updated_ord) = match rec.venue {
             Venue::Binance => (
@@ -204,7 +256,8 @@ pub fn export_for_workstation(
                 receipt_time_ms: receipt_ms,
                 ingestion_seq: rec.capture_ordinal,
             };
-            quotes_lines.push(serde_json::to_string(&quote)?);
+            serde_json::to_writer(&mut quotes_writer, &quote)?;
+            quotes_writer.write_all(b"\n")?;
 
             l2_idx += 1;
             let (bids, asks) = format_book_l2(book, 15);
@@ -218,43 +271,28 @@ pub fn export_for_workstation(
                 bids,
                 asks,
             };
-            l2_lines.push(serde_json::to_string(&snap)?);
+            serde_json::to_writer(&mut l2_writer, &snap)?;
+            l2_writer.write_all(b"\n")?;
         }
     }
 
-    let orders_str = String::new();
-    let fills_str = String::new();
-    let market_trades_str = String::new();
-    let quotes_str = if quotes_lines.is_empty() {
-        String::new()
-    } else {
-        format!("{}\n", quotes_lines.join("\n"))
-    };
-    let l2_str = if l2_lines.is_empty() {
-        String::new()
-    } else {
-        format!("{}\n", l2_lines.join("\n"))
-    };
+    quotes_writer.flush()?;
+    trades_writer.flush()?;
+    l2_writer.flush()?;
+    let stream_stats = stream.finish_stats();
 
-    let digest_value = compute_workstation_digest(
-        &orders_str,
-        &fills_str,
-        &quotes_str,
-        &market_trades_str,
-        &l2_str,
-    );
-
+    let digest_value = compute_workstation_digest_from_files(out)?;
     let (base_asset, quote_currency) = instrument.split_once('-').unwrap_or((instrument, "USD"));
 
     let manifest = ExportManifest {
         schema_version: "1.0",
         dataset_id,
         title: "Dual-Venue Market-Data Recorder Export",
-        description: "Deterministic Binance + Kraken top-of-book quotes and Level-2 snapshots replayed from append-only MDRTAPE1 tape (invalid/gapped states omitted).",
+        description: "Deterministic Binance + Kraken top-of-book quotes, Level-2 snapshots, and public trades replayed in O(1) memory from MDRTAPE1 tape (invalid/gapped states omitted).",
         provenance: "RECORDED_CAPTURE",
         source: "Exported by market-data-recorder (Project B) conforming to Project A COMPANION_CONTRACT.md",
         source_license: "MIT",
-        session: &summary.sha256_prefix,
+        session: &stream_stats.sha256_prefix,
         venue: "BINANCE_KRAKEN_DUAL",
         instrument: ExportInstrument {
             symbol: instrument,
@@ -274,13 +312,6 @@ pub fn export_for_workstation(
         },
     };
 
-    let out = output_dir.as_ref();
-    std::fs::create_dir_all(out)?;
-    std::fs::write(out.join("orders.jsonl"), orders_str)?;
-    std::fs::write(out.join("fills.jsonl"), fills_str)?;
-    std::fs::write(out.join("quotes.jsonl"), quotes_str)?;
-    std::fs::write(out.join("market_trades.jsonl"), market_trades_str)?;
-    std::fs::write(out.join("l2_snapshots.jsonl"), l2_str)?;
     std::fs::write(
         out.join("manifest.json"),
         serde_json::to_string_pretty(&manifest)?,
@@ -290,6 +321,7 @@ pub fn export_for_workstation(
         output_dir: out.display().to_string(),
         dataset_id: dataset_id.to_string(),
         quote_count: q_idx,
+        trade_count: t_idx,
         l2_snapshot_count: l2_idx,
         sha256_digest: digest_value,
     })
