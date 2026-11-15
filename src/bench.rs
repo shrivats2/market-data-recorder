@@ -9,7 +9,7 @@ use crate::adapter::{VenueEvent, decode_record_payload};
 use crate::error::RecorderError;
 use crate::query::kraken_official_worked_example_json;
 use crate::reducer::{DualVenueReducer, OrderBook};
-use crate::tape::{TapeRecord, now_utc_ns};
+use crate::tape::{TapeRecord, TapeStream, TapeWriter, now_utc_ns};
 use crate::types::{BookLevel, Channel, Venue};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,8 +56,10 @@ pub struct BenchmarkSuiteReport {
     pub workload_mix: &'static str,
     pub peak_rss_bytes: Option<u64>,
     pub peak_rss_mib: Option<f64>,
+    pub lz4_tape_compression_ratio: f64,
     pub full_parse_to_publish: BenchPhaseReport,
     pub in_memory_book_mutation: BenchPhaseReport,
+    pub streaming_lz4_tape_replay: BenchPhaseReport,
 }
 
 struct PreparedEvent {
@@ -457,7 +459,7 @@ pub fn run_benchmark_suite(
     let mut_elapsed_sec = mut_total_ns as f64 / 1_000_000_000.0;
     let in_memory_book_mutation = BenchPhaseReport {
         phase_name: "in_memory_book_mutation",
-        description: "Pre-parsed FixedPoint BTreeMap apply_side_updates + Kraken top-10 CRC32 check + TopOfBook publish (no JSON parse/IO)",
+        description: "Zero-alloc Copy BookLevel BTreeMap apply_side_slice + streaming Kraken top-10 CRC32 + TopOfBook publish (no JSON parse/IO)",
         runs,
         warmup_runs,
         events_per_run,
@@ -466,6 +468,71 @@ pub fn run_benchmark_suite(
         throughput_events_per_sec: (total_measured_events as f64) / mut_elapsed_sec.max(1e-9),
         latency: build_latency_distribution(mut_samples, sample_batch_size),
         final_book_digest: final_mut_digest,
+    };
+
+    // Phase 3: Write LZ4-compressed v2 tape once, then benchmark O(1) streaming decode + reduce replay
+    let bench_dir = std::env::temp_dir().join(format!("mdr-bench-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&bench_dir);
+    let tape_path = bench_dir.join("bench.tape");
+    let manifest_path = bench_dir.join("bench_manifest.json");
+    let _ = std::fs::remove_file(&tape_path);
+    let _ = std::fs::remove_file(&manifest_path);
+    {
+        let mut writer = TapeWriter::open_or_create(&tape_path, &manifest_path)?;
+        for item in &prepared {
+            writer.append(
+                item.record.venue,
+                item.record.channel,
+                &item.record.instrument,
+                item.record.receipt_ns,
+                item.record.venue_time_ns,
+                &item.record.raw_bytes,
+            )?;
+        }
+        writer.flush()?;
+    }
+
+    let mut tape_samples = Vec::with_capacity(runs);
+    let mut tape_total_ns = 0u128;
+    let mut final_tape_digest = String::new();
+    let mut compression_ratio = 1.0f64;
+
+    for run_idx in 0..(warmup_runs + runs) {
+        let mut r = base_reducer.clone();
+        let t0 = Instant::now();
+        let mut stream = TapeStream::open(&tape_path, 0)?;
+        for item in &mut stream {
+            let rec = item?;
+            let evt = decode_record_payload(rec.venue, rec.channel, &rec.raw_bytes)?;
+            r.apply_event(&rec, evt);
+            black_box(r.binance.book.top_of_book());
+        }
+        let elapsed_ns = t0.elapsed().as_nanos();
+        let s_stats = stream.finish_stats();
+        if s_stats.stored_payload_bytes > 0 {
+            compression_ratio =
+                s_stats.raw_payload_bytes as f64 / s_stats.stored_payload_bytes as f64;
+        }
+        if run_idx >= warmup_runs {
+            tape_total_ns += elapsed_ns;
+            tape_samples.push((elapsed_ns / events_per_run as u128) as u64);
+            final_tape_digest = r.canonical_hash();
+        }
+    }
+    let _ = std::fs::remove_dir_all(&bench_dir);
+
+    let tape_elapsed_sec = tape_total_ns as f64 / 1_000_000_000.0;
+    let streaming_lz4_tape_replay = BenchPhaseReport {
+        phase_name: "streaming_lz4_tape_replay",
+        description: "O(1) TapeStream LZ4 v2 file read + CRC32 verify + RawValue decode + DualVenueReducer replay",
+        runs,
+        warmup_runs,
+        events_per_run,
+        total_measured_events,
+        total_elapsed_ms: tape_total_ns as f64 / 1_000_000.0,
+        throughput_events_per_sec: (total_measured_events as f64) / tape_elapsed_sec.max(1e-9),
+        latency: build_latency_distribution(tape_samples, events_per_run),
+        final_book_digest: final_tape_digest,
     };
 
     let peak_rss_bytes = read_peak_rss_bytes();
@@ -477,29 +544,31 @@ pub fn run_benchmark_suite(
         workload_mix: "50% Binance diff (2 levels) + 50% Kraken book update (2 levels + top-10 CRC32) on seeded dual book",
         peak_rss_bytes,
         peak_rss_mib,
+        lz4_tape_compression_ratio: compression_ratio,
         full_parse_to_publish,
         in_memory_book_mutation,
+        streaming_lz4_tape_replay,
     })
 }
 
 fn apply_preparsed_mutation(reducer: &mut DualVenueReducer, event: &VenueEvent) {
     match event {
         VenueEvent::BinanceDiff { bids, asks, .. } => {
-            apply_cloned_levels(&mut reducer.binance.book, bids, asks);
+            apply_zero_alloc_levels(&mut reducer.binance.book, bids, asks);
         }
         VenueEvent::KrakenBook { bids, asks, .. } => {
-            apply_cloned_levels(&mut reducer.kraken.book, bids, asks);
+            apply_zero_alloc_levels(&mut reducer.kraken.book, bids, asks);
             black_box(reducer.kraken.book.kraken_top10_crc32());
         }
         VenueEvent::BinanceSnapshot { bids, asks, .. } => {
             reducer.binance.book.clear();
-            apply_cloned_levels(&mut reducer.binance.book, bids, asks);
+            apply_zero_alloc_levels(&mut reducer.binance.book, bids, asks);
         }
-        VenueEvent::IngestionLoss { .. } => {}
+        VenueEvent::MarketTrade { .. } | VenueEvent::IngestionLoss { .. } => {}
     }
 }
 
-fn apply_cloned_levels(book: &mut OrderBook, bids: &[BookLevel], asks: &[BookLevel]) {
-    book.apply_side_updates(true, bids.to_vec());
-    book.apply_side_updates(false, asks.to_vec());
+fn apply_zero_alloc_levels(book: &mut OrderBook, bids: &[BookLevel], asks: &[BookLevel]) {
+    book.apply_side_slice(true, bids);
+    book.apply_side_slice(false, asks);
 }

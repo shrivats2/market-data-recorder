@@ -8,22 +8,23 @@ use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 
 use market_data_recorder::bench::run_benchmark_suite;
-use market_data_recorder::capture::{InboundFrame, run_bounded_burst};
+use market_data_recorder::capture::{InboundFrame, run_bounded_burst_with_delays};
 use market_data_recorder::checkpoint::ReplayCheckpoint;
 use market_data_recorder::error::RecorderError;
 use market_data_recorder::export::export_for_workstation;
+use market_data_recorder::live::{LiveCaptureConfig, run_live_capture};
 use market_data_recorder::query::{
     AsOfTarget, DEFAULT_STALENESS_THRESHOLD_MS, build_incident_report,
     kraken_official_worked_example_json, render_incident_markdown, replay_tape,
 };
-use market_data_recorder::tape::{TapeWriter, now_utc_ns, read_tape_from_offset};
+use market_data_recorder::tape::{TapeStream, TapeWriter, now_utc_ns};
 use market_data_recorder::types::{CLOCK_SAMPLING_POLICY, Channel, Venue};
 
 #[derive(Debug, Parser)]
 #[command(
     name = "market-data-recorder",
     version,
-    about = "Deterministic dual-venue (Binance + Kraken) market-data recorder, raw tape verifier, book reducer, and as-of audit CLI."
+    about = "Deterministic dual-venue (Binance + Kraken) market-data recorder, raw tape verifier, book reducer, live WS/REST collector, and as-of audit CLI."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -32,19 +33,21 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Verify raw binary tape headers, interior CRC32s, and capture ordinal monotonicity.
+    /// Streamingly verify raw binary tape headers, interior CRC32s, and capture ordinal monotonicity in O(1) memory.
     Verify(VerifyArgs),
-    /// Replay a tape from genesis or a verified checkpoint and emit canonical state hashes.
+    /// Replay a tape in O(1) memory from genesis or a verified checkpoint and emit canonical state hashes.
     Replay(ReplayArgs),
     /// Query dual-venue top-of-book and cross-venue spread usability as of an ordinal or receipt_ns.
     AsOf(AsOfArgs),
     /// Produce a structured incident & stale-spread audit report for a recorded tape.
     Incident(IncidentArgs),
-    /// Export valid reduced quotes and L2 snapshots in Project A (execution-workstation) JSONL format.
+    /// Export valid reduced quotes, L2 snapshots, and public trades in Project A JSONL format.
     ExportWorkstation(ExportArgs),
+    /// Connect to live Binance Spot & Kraken WebSocket v2 feeds and record an LZ4-compressed MDRTAPE1 capture.
+    Live(LiveArgs),
     /// Run separated release-mode throughput and latency benchmarks.
     Bench(BenchArgs),
-    /// Execute end-to-end deterministic demonstration covering sync, gaps, stale spreads, crash recovery, and burst overflow.
+    /// Execute end-to-end deterministic demonstration covering sync, gaps, stale spreads, fast tail recovery, and isolated queue backpressure.
     Demo(DemoArgs),
 }
 
@@ -123,6 +126,26 @@ struct ExportArgs {
 }
 
 #[derive(Debug, Args)]
+struct LiveArgs {
+    #[arg(long)]
+    tape: PathBuf,
+    #[arg(long)]
+    manifest: Option<PathBuf>,
+    #[arg(long, default_value = "BTC-USDT")]
+    instrument: String,
+    #[arg(long, default_value = "btcusdt")]
+    binance_symbol: String,
+    #[arg(long, default_value = "BTC/USD")]
+    kraken_pair: String,
+    #[arg(long, default_value_t = 15)]
+    duration_secs: u64,
+    #[arg(long, default_value_t = 4096)]
+    queue_capacity: usize,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
 struct BenchArgs {
     #[arg(long, default_value_t = 10_000)]
     events: usize,
@@ -138,7 +161,6 @@ struct BenchArgs {
 
 #[derive(Debug, Args)]
 struct DemoArgs {
-    /// Directory where reproducible demo artifacts (tape, checkpoint, export, incident report) are written.
     #[arg(long)]
     out_dir: Option<PathBuf>,
     #[arg(long)]
@@ -150,7 +172,9 @@ struct VerifySummary {
     tape_path: String,
     format_version: u16,
     created_utc_ns: u64,
-    record_count: usize,
+    record_count: u64,
+    compressed_records: u64,
+    compression_ratio: f64,
     durable_end_offset: u64,
     file_len: u64,
     torn_tail_bytes: u64,
@@ -162,7 +186,9 @@ struct VerifySummary {
 #[derive(Debug, Serialize)]
 struct DemoSummary {
     clock_policy: &'static str,
+    tape_format_version: u16,
     session_ids_seen: Vec<u64>,
+    used_fast_tail_recovery: bool,
     torn_tail_recovered_bytes: u64,
     corrupt_interior_rejected: bool,
     checkpoint_v2_rejected: bool,
@@ -172,8 +198,10 @@ struct DemoSummary {
     binance_gap_detected_and_restored: bool,
     stale_spread_blocked: bool,
     queue_drained_lost: u64,
-    queue_slow_consumer_lost: u64,
+    queue_isolated_binance_lost: u64,
+    queue_isolated_kraken_lost: u64,
     workstation_export_quotes: usize,
+    workstation_export_trades: usize,
     workstation_export_digest: String,
     incident_report_markdown_path: Option<String>,
 }
@@ -193,27 +221,40 @@ async fn main() -> ExitCode {
 async fn run(cli: Cli) -> Result<(), RecorderError> {
     match cli.command {
         Commands::Verify(args) => {
-            let summary = read_tape_from_offset(&args.tape, 0)?;
+            let mut stream = TapeStream::open(&args.tape, 0)?;
+            for item in &mut stream {
+                let _ = item?;
+            }
+            let s = stream.finish_stats();
+            let ratio = if s.stored_payload_bytes > 0 {
+                s.raw_payload_bytes as f64 / s.stored_payload_bytes as f64
+            } else {
+                1.0
+            };
             let out = VerifySummary {
                 tape_path: args.tape.display().to_string(),
-                format_version: summary.format_version,
-                created_utc_ns: summary.created_utc_ns,
-                record_count: summary.records.len(),
-                durable_end_offset: summary.durable_end_offset,
-                file_len: summary.file_len,
-                torn_tail_bytes: summary.torn_tail_bytes,
-                sha256_prefix: summary.sha256_prefix,
-                last_session_id: summary.records.last().map(|r| r.session_id),
-                last_capture_ordinal: summary.records.last().map(|r| r.capture_ordinal),
+                format_version: s.format_version,
+                created_utc_ns: s.created_utc_ns,
+                record_count: s.records_read,
+                compressed_records: s.compressed_records,
+                compression_ratio: ratio,
+                durable_end_offset: s.durable_end_offset,
+                file_len: s.file_len,
+                torn_tail_bytes: s.torn_tail_bytes,
+                sha256_prefix: s.sha256_prefix,
+                last_session_id: s.last_session_id,
+                last_capture_ordinal: s.last_capture_ordinal,
             };
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&out)?);
             } else {
-                println!("Verified raw tape: {}", out.tape_path);
+                println!("Verified raw tape (O(1) stream): {}", out.tape_path);
                 println!(
-                    "  version={} records={} durable_offset={}/{} torn_tail_bytes={} sha256_prefix={}",
+                    "  version={} records={} compressed={} ratio={:.2}x durable_offset={}/{} torn_tail_bytes={} sha256_prefix={}",
                     out.format_version,
                     out.record_count,
+                    out.compressed_records,
+                    out.compression_ratio,
                     out.durable_end_offset,
                     out.file_len,
                     out.torn_tail_bytes,
@@ -222,7 +263,7 @@ async fn run(cli: Cli) -> Result<(), RecorderError> {
             }
         }
         Commands::Replay(args) => {
-            let (outcome, _as_of, _reducer, _applied) = replay_tape(
+            let (outcome, _as_of, _reducer) = replay_tape(
                 &args.tape,
                 &args.instrument,
                 args.checkpoint.as_deref(),
@@ -258,7 +299,7 @@ async fn run(cli: Cli) -> Result<(), RecorderError> {
                     ));
                 }
             };
-            let (_outcome, as_of, _reducer, _applied) = replay_tape(
+            let (_outcome, as_of, _reducer) = replay_tape(
                 &args.tape,
                 &args.instrument,
                 args.checkpoint.as_deref(),
@@ -296,7 +337,7 @@ async fn run(cli: Cli) -> Result<(), RecorderError> {
             }
         }
         Commands::Incident(args) => {
-            let (full_outcome, full_as_of, _reducer, _recs) = replay_tape(
+            let (full_outcome, full_as_of, _reducer) = replay_tape(
                 &args.tape,
                 &args.instrument,
                 None,
@@ -306,7 +347,7 @@ async fn run(cli: Cli) -> Result<(), RecorderError> {
             )?;
             let mut checks = vec![full_as_of];
             if let Some(ts) = args.receipt_ns {
-                let (_o, ts_as_of, _r, _a) = replay_tape(
+                let (_o, ts_as_of, _r) = replay_tape(
                     &args.tape,
                     &args.instrument,
                     None,
@@ -337,13 +378,58 @@ async fn run(cli: Cli) -> Result<(), RecorderError> {
                 println!("{}", serde_json::to_string_pretty(&summary)?);
             } else {
                 println!(
-                    "Exported dataset '{}' to {} (quotes={}, l2_snapshots={}, sha256={})",
+                    "Exported dataset '{}' to {} (quotes={}, trades={}, l2_snapshots={}, sha256={})",
                     summary.dataset_id,
                     summary.output_dir,
                     summary.quote_count,
+                    summary.trade_count,
                     summary.l2_snapshot_count,
                     summary.sha256_digest
                 );
+            }
+        }
+        Commands::Live(args) => {
+            let manifest = args
+                .manifest
+                .unwrap_or_else(|| args.tape.with_extension("manifest.json"));
+            let mut cfg = LiveCaptureConfig::public_btc(args.tape, manifest, args.duration_secs);
+            cfg.instrument = args.instrument;
+            cfg.binance_symbol = args.binance_symbol.to_ascii_lowercase();
+            cfg.binance_ws_url = format!(
+                "wss://stream.binance.com:9443/ws/{}@depth@100ms",
+                cfg.binance_symbol
+            );
+            cfg.binance_rest_url = format!(
+                "https://api.binance.com/api/v3/depth?symbol={}&limit=1000",
+                cfg.binance_symbol.to_ascii_uppercase()
+            );
+            cfg.kraken_pair = args.kraken_pair;
+            cfg.queue_capacity_per_venue = args.queue_capacity;
+
+            let report = run_live_capture(cfg).await?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Live Capture Complete (session={}, durable_offset={})",
+                    report.stats.session_id, report.stats.final_durable_offset
+                );
+                println!(
+                    "  Binance: messages={} snapshots={} reconnects={} dropped={}",
+                    report.binance_messages,
+                    report.binance_snapshots,
+                    report.binance_reconnects,
+                    report.stats.binance_dropped_frames
+                );
+                println!(
+                    "  Kraken : messages={} reconnects={} dropped={}",
+                    report.kraken_messages,
+                    report.kraken_reconnects,
+                    report.stats.kraken_dropped_frames
+                );
+                if let Some(err) = report.last_error {
+                    println!("  Note / last transport error: {err}");
+                }
             }
         }
         Commands::Bench(args) => {
@@ -366,13 +452,15 @@ async fn run(cli: Cli) -> Result<(), RecorderError> {
                     report.environment.rustc_version
                 );
                 println!(
-                    "  Workload digest: {} | Peak RSS: {:.2} MiB",
+                    "  Workload digest: {} | LZ4 ratio: {:.2}x | Peak RSS: {:.2} MiB",
                     report.fixture_sha256_prefix,
+                    report.lz4_tape_compression_ratio,
                     report.peak_rss_mib.unwrap_or(0.0)
                 );
                 for phase in [
                     &report.full_parse_to_publish,
                     &report.in_memory_book_mutation,
+                    &report.streaming_lz4_tape_replay,
                 ] {
                     println!(
                         "  [{}] {:.0} events/s | p50={} ns p95={} ns p99={} ns (runs={}, events/run={})",
@@ -455,9 +543,9 @@ async fn run_demo_suite(root: &Path) -> Result<DemoSummary, RecorderError> {
     let base_ns: u64 = 1_731_000_000_000_000_000;
     let ms = |m: u64| base_ns + m * 1_000_000;
 
-    // Session 1: Binance buffered bridge [99, 101] + Snapshot 100 + Repeat [100,101] + Kraken Official Example (3310070434)
     let mut writer = TapeWriter::open_or_create(&tape_path, &manifest_path)?;
-    // Ordinal 1: buffered diff [99, 101] arriving before snapshot 100
+    let tape_format_version = writer.format_version();
+
     writer.append(
         Venue::Binance,
         Channel::BinanceDiff,
@@ -466,7 +554,6 @@ async fn run_demo_suite(root: &Path) -> Result<DemoSummary, RecorderError> {
         Some(1_731_000_000_010_000_000),
         br#"{"E":1731000000010,"U":99,"u":101,"b":[["45283.6","0.40000000"]],"a":[["45285.1","0.25000000"]]}"#,
     )?;
-    // Ordinal 2: Kraken official worked snapshot (CRC32 = 3310070434)
     writer.append(
         Venue::Kraken,
         Channel::KrakenBook,
@@ -475,7 +562,6 @@ async fn run_demo_suite(root: &Path) -> Result<DemoSummary, RecorderError> {
         None,
         &kraken_official_worked_example_json(),
     )?;
-    // Ordinal 3: Binance snapshot lastUpdateId = 100
     writer.append(
         Venue::Binance,
         Channel::BinanceSnapshot,
@@ -484,7 +570,6 @@ async fn run_demo_suite(root: &Path) -> Result<DemoSummary, RecorderError> {
         None,
         br#"{"lastUpdateId":100,"bids":[["45283.5","0.10000000"],["45282.0","1.00000000"]],"asks":[["45285.2","0.20000000"],["45286.0","1.00000000"]]}"#,
     )?;
-    // Ordinal 4: Repeat Binance diff [100, 101] ignored idempotently
     writer.append(
         Venue::Binance,
         Channel::BinanceDiff,
@@ -493,14 +578,20 @@ async fn run_demo_suite(root: &Path) -> Result<DemoSummary, RecorderError> {
         Some(1_731_000_000_040_000_000),
         br#"{"E":1731000000040,"U":100,"u":101,"b":[["45280.0","9.00000000"]],"a":[]}"#,
     )?;
+    writer.append(
+        Venue::Binance,
+        Channel::BinanceTrade,
+        "BTC-USDT",
+        ms(45),
+        Some(1_731_000_000_045_000_000),
+        br#"{"t":88101,"T":1731000000045,"p":"45285.1","q":"0.15000000","m":false}"#,
+    )?;
     writer.flush()?;
     drop(writer);
 
-    // Save checkpoint at ordinal 4 before crash/restart & gap injection
-    let (_pre_out, _pre_asof, _pre_red, _) =
+    let (_pre_out, _pre_asof, _pre_red) =
         replay_tape(&tape_path, "BTC-USDT", None, Some(&ckpt_path), None, 500)?;
 
-    // Negative check 1: checkpoint version v2 mismatch must be rejected
     let v2_ckpt_path = root.join("ckpt_v2_invalid.json");
     let mut bad_ckpt = ReplayCheckpoint::load_checked(&ckpt_path)?;
     bad_ckpt.checkpoint_version = 2;
@@ -513,20 +604,18 @@ async fn run_demo_suite(root: &Path) -> Result<DemoSummary, RecorderError> {
         })
     );
 
-    // Simulate torn final record at EOF from crash prior to flush
     {
         let mut f = OpenOptions::new().append(true).open(&tape_path)?;
         f.write_all(&[
-            0x40, 0x00, 0x00, 0x00, 0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03,
+            0x48, 0x00, 0x00, 0x00, 0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03,
         ])?;
         f.sync_all()?;
     }
 
-    // Session 2 after restart: TapeWriter recovers torn tail & increments session ID cleanly
     let mut writer2 = TapeWriter::open_or_create(&tape_path, &manifest_path)?;
     let torn_tail_recovered_bytes = writer2.recovered_torn_bytes();
+    let used_fast_tail_recovery = writer2.used_fast_tail_recovery();
 
-    // Ordinal 5: Binance gap [103, 103] skips 102 and rallies above Kraken ask -> apparent crossed spread while Binance is invalid!
     writer2.append(
         Venue::Binance,
         Channel::BinanceDiff,
@@ -535,7 +624,6 @@ async fn run_demo_suite(root: &Path) -> Result<DemoSummary, RecorderError> {
         Some(1_731_000_000_100_000_000),
         br#"{"E":1731000000100,"U":103,"u":103,"b":[["45295.0","0.50000000"]],"a":[["45296.0","0.50000000"]]}"#,
     )?;
-    // Ordinal 6: Binance new snapshot (id=200) + Ordinal 7 bridge [200, 202] rallies Binance to 45295.0 while Kraken stays Valid but OLD (ms(20))!
     writer2.append(
         Venue::Binance,
         Channel::BinanceSnapshot,
@@ -555,7 +643,6 @@ async fn run_demo_suite(root: &Path) -> Result<DemoSummary, RecorderError> {
     writer2.flush()?;
     drop(writer2);
 
-    // Negative check 2: corrupt interior byte -> must fail verification with CorruptInteriorRecord
     std::fs::copy(&tape_path, &corrupt_tape_path)?;
     {
         let mut bytes = std::fs::read(&corrupt_tape_path)?;
@@ -564,72 +651,81 @@ async fn run_demo_suite(root: &Path) -> Result<DemoSummary, RecorderError> {
             std::fs::write(&corrupt_tape_path, bytes)?;
         }
     }
+    let mut corrupt_stream = TapeStream::open(&corrupt_tape_path, 0)?;
     let corrupt_interior_rejected = matches!(
-        read_tape_from_offset(&corrupt_tape_path, 0),
-        Err(RecorderError::CorruptInteriorRecord { .. })
+        corrupt_stream.next(),
+        Some(Err(RecorderError::CorruptInteriorRecord { .. }))
     );
 
-    let full_summary = read_tape_from_offset(&tape_path, 0)?;
-    let mut session_ids_seen: Vec<u64> =
-        full_summary.records.iter().map(|r| r.session_id).collect();
-    session_ids_seen.dedup();
+    let mut session_ids_seen = Vec::new();
+    let mut stream = TapeStream::open(&tape_path, 0)?;
+    for item in &mut stream {
+        let r = item?;
+        if session_ids_seen.last().copied() != Some(r.session_id) {
+            session_ids_seen.push(r.session_id);
+        }
+    }
 
-    // Replay full tape vs resume from checkpoint with staleness threshold 500ms:
-    let (full_out, stale_end_asof, _, _) =
-        replay_tape(&tape_path, "BTC-USDT", None, None, None, 500)?;
-    let (ckpt_out, _, _, _) =
-        replay_tape(&tape_path, "BTC-USDT", Some(&ckpt_path), None, None, 500)?;
-    let (_, at_gap_asof, _, _) = replay_tape(
+    let (full_out, stale_end_asof, _) = replay_tape(&tape_path, "BTC-USDT", None, None, None, 500)?;
+    let (ckpt_out, _, _) = replay_tape(&tape_path, "BTC-USDT", Some(&ckpt_path), None, None, 500)?;
+    let (_, at_gap_asof, _) = replay_tape(
         &tape_path,
         "BTC-USDT",
         None,
         None,
-        Some(AsOfTarget::Ordinal(5)),
+        Some(AsOfTarget::Ordinal(6)),
         500,
     )?;
 
-    let report = build_incident_report(
-        full_out.clone(),
-        vec![at_gap_asof.clone(), stale_end_asof.clone()],
-    );
+    let report = build_incident_report(full_out.clone(), vec![at_gap_asof, stale_end_asof.clone()]);
     std::fs::write(&incident_md_path, render_incident_markdown(&report))?;
 
-    // Bounded queue stress: Drained vs Lost
-    let sample_frames: Vec<InboundFrame> = (0..24u64)
-        .map(|i| {
-            InboundFrame::with_receipt_ns(
-                Venue::Binance,
-                Channel::BinanceDiff,
-                "BTC-USDT",
-                ms(3000 + i),
-                None,
-                format!(
-                    r#"{{"E":1731000003000,"U":{},"u":{},"b":[],"a":[]}}"#,
-                    300 + i,
-                    300 + i
-                )
-                .into_bytes(),
+    let mut mixed_frames: Vec<InboundFrame> = Vec::new();
+    for i in 0..24u64 {
+        mixed_frames.push(InboundFrame::with_receipt_ns(
+            Venue::Binance,
+            Channel::BinanceDiff,
+            "BTC-USDT",
+            ms(3000 + i),
+            None,
+            format!(
+                r#"{{"E":1731000003000,"U":{},"u":{},"b":[],"a":[]}}"#,
+                300 + i,
+                300 + i
             )
-        })
-        .collect();
-    let drained_stats = run_bounded_burst(
+            .into_bytes(),
+        ));
+    }
+    for i in 0..4u64 {
+        mixed_frames.push(InboundFrame::with_receipt_ns(
+            Venue::Kraken,
+            Channel::KrakenBook,
+            "BTC-USDT",
+            ms(3100 + i),
+            None,
+            kraken_official_worked_example_json(),
+        ));
+    }
+
+    let drained_stats = run_bounded_burst_with_delays(
         &burst_drained_tape,
         &burst_drained_manifest,
         32,
-        sample_frames.clone(),
+        mixed_frames.clone(),
+        None,
         None,
     )
     .await?;
-    let lost_stats = run_bounded_burst(
+    let lost_stats = run_bounded_burst_with_delays(
         &burst_lost_tape,
         &burst_lost_manifest,
-        2,
-        sample_frames,
+        4,
+        mixed_frames,
         Some(Duration::from_millis(8)),
+        None,
     )
     .await?;
 
-    // Export compatible Project A dataset
     let export = export_for_workstation(
         &tape_path,
         &export_dir,
@@ -640,7 +736,9 @@ async fn run_demo_suite(root: &Path) -> Result<DemoSummary, RecorderError> {
 
     Ok(DemoSummary {
         clock_policy: CLOCK_SAMPLING_POLICY,
+        tape_format_version,
         session_ids_seen,
+        used_fast_tail_recovery,
         torn_tail_recovered_bytes,
         corrupt_interior_rejected,
         checkpoint_v2_rejected,
@@ -650,26 +748,35 @@ async fn run_demo_suite(root: &Path) -> Result<DemoSummary, RecorderError> {
         binance_gap_detected_and_restored: full_out
             .incidents
             .iter()
-            .any(|inc| inc.venue == Venue::Binance && inc.restored_ordinal == Some(7)),
+            .any(|inc| inc.venue == Venue::Binance && inc.restored_ordinal == Some(8)),
         stale_spread_blocked: !matches!(
             stale_end_asof.spread_status,
             market_data_recorder::query::SpreadStatus::Usable
         ) && stale_end_asof.usable_cross_venue_edge.is_none()
             && stale_end_asof.apparent_cross_venue_edge.is_some(),
         queue_drained_lost: drained_stats.dropped_frames,
-        queue_slow_consumer_lost: lost_stats.dropped_frames,
+        queue_isolated_binance_lost: lost_stats.binance_dropped_frames,
+        queue_isolated_kraken_lost: lost_stats.kraken_dropped_frames,
         workstation_export_quotes: export.quote_count,
+        workstation_export_trades: export.trade_count,
         workstation_export_digest: export.sha256_digest,
         incident_report_markdown_path: Some(incident_md_path.display().to_string()),
     })
 }
 
 fn print_human_demo(d: &DemoSummary) {
-    println!("Market-Data Recorder Demo Suite (Binance + Kraken)");
+    println!(
+        "Market-Data Recorder Demo Suite (Binance + Kraken, MDRTAPE1 v{})",
+        d.tape_format_version
+    );
     println!("  Clock policy                    : {}", d.clock_policy);
     println!(
         "  Sessions across restart         : {:?}",
         d.session_ids_seen
+    );
+    println!(
+        "  Fast O(1) tail-seek recovery    : {}",
+        d.used_fast_tail_recovery
     );
     println!(
         "  Torn trailing bytes truncated   : {} bytes",
@@ -697,12 +804,13 @@ fn print_human_demo(d: &DemoSummary) {
         d.stale_spread_blocked
     );
     println!(
-        "  Bounded queue drained/slow-lost : drained_lost={} | overflow_lost={}",
-        d.queue_drained_lost, d.queue_slow_consumer_lost
+        "  Per-venue bounded queue isolation: drained_lost={} | binance_lost={} | kraken_lost={}",
+        d.queue_drained_lost, d.queue_isolated_binance_lost, d.queue_isolated_kraken_lost
     );
     println!(
-        "  Workstation export              : {} quotes (sha256={})",
+        "  Workstation export              : {} quotes, {} trades (sha256={})",
         d.workstation_export_quotes,
+        d.workstation_export_trades,
         &d.workstation_export_digest[..16]
     );
 }
