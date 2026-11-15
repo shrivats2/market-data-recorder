@@ -8,21 +8,21 @@ cargo run --locked --release -- demo --out-dir target/demo-artifacts --json
 
 ## Summary of Dual-Venue Audit Trace (`BTC-USDT`)
 
-- **Tape Format**: `MDRTAPE1` (v1), 7 surviving durable records after recovering **11 truncated tail bytes** across process restart (**Session 1 -> Session 2**)
-- **Tape SHA-256 Digest**: `4de56704455d64f29ec43fd8aba4c9bcc7ae5a384fd5b026508bc654c6bd3865`
-- **Final Canonical Hash (Full Replay == Checkpoint v1 Resume)**: `651ecd2055a5c216b6f2cf510dd958be4879570506d3265e3e5cf704413f1fff`
+- **Tape Format**: `MDRTAPE1` v2 (LZ4-capable), 8 durable records after recovering **11 truncated tail bytes** via `O(1)` tail-seek recovery across restart (`used_fast_tail_recovery = true`, **Session 1 -> Session 2**)
+- **Tape SHA-256 Digest**: `fe4d9be875529fef12a0da3899feb038fc6ab0bae551bf0f2858b11945702804`
+- **Final Canonical Hash (Full Streaming Replay == Checkpoint v1 Resume)**: `79f68e188b57fc3339871a7f185ef440570c6da43a572bdc329a441da6dbb9b5`
 
 ## Detected Venue Validity Incidents
 
 | ID | Venue | Reason | Detected Ordinal | Detected Byte Offset | Restored Ordinal | Restored Byte Offset |
 |---:|:---|:---|---:|---:|---:|---:|
-| 1 | binance | `sequence_gap(expected=102, got=103)` | 5 | 1851 | 7 | 2212 |
+| 1 | binance | `sequence_gap(expected=102, got=103)` | 6 | 1165 | 8 | 1479 |
 
-Note that Incident #1 reflects Binance Spot diff `[103, 103]` exposing missing update `102` after buffered bridge `[99, 101]` (`snapshot lastUpdateId=100`). Binance stayed `Invalid` at snapshot `200` (ordinal 6) until bridging diff `[200, 202]` closed Incident #1 at ordinal 7. Throughout ordinals 5–7, historical `as-of --ordinal 5` preserves Binance `Invalid` permanently in audit replays.
+Incident #1 captures Binance Spot diff `[103, 103]` exposing missing update `102` after buffered bridge `[99, 101]` (`snapshot lastUpdateId=100`, followed by trade ordinal 5). Binance stays `Invalid` through snapshot `200` (ordinal 7) until bridging diff `[200, 202]` closes Incident #1 at ordinal 8. Historical `as-of --ordinal 6` preserves Binance `Invalid` permanently.
 
 ## Cross-Venue `As-Of` Spread Evaluations (`max_age = 500 ms`)
 
-### 1. Mid-Incident Query (`ordinal <= 5` at `1731000000100000000 ns`)
+### 1. Mid-Incident Query (`ordinal <= 6` at `1731000000100000000 ns`)
 
 | Metric | Binance | Kraken |
 |---|---|---|
@@ -36,8 +36,6 @@ Note that Incident #1 reflects Binance Spot diff `[103, 103]` exposing missing u
 
 ### 2. Apparent Arbitrage Caused by Stale Peer (`full_tape` at `1731000002520000000 ns`)
 
-After Binance restores and rallies to `45295.5 / 45296.5`, Kraken has not emitted an update for `2500 ms` (`> 500 ms` threshold):
-
 | Metric | Binance | Kraken |
 |---|---|---|
 | Individual Validity | `Valid` (`update_id=202`) | `Valid` (`checksum=3310070434`) |
@@ -49,7 +47,12 @@ After Binance restores and rallies to `45295.5 / 45296.5`, Kraken has not emitte
 - **Usable Cross-Venue Edge**: `none (blocked)`
 - **Spread Status**: `unusable` (`kraken stale (age 2500ms > threshold 500ms)`)
 
-A naive desk consumer looking solely at valid individual CRC/sequence state without cross-venue age gating would emit a false `+10.3` cross-exchange arbitrage opportunity; `as-of` strictly suppresses it.
+## Live Public Feed Capture Sanity Verification
+
+Executed against live public Binance Spot (`wss://stream.binance.com:9443/ws/btcusdt@depth@100ms` + `api.binance.com/api/v3/depth?symbol=BTCUSDT&limit=1000`) and Kraken Spot WebSocket v2 (`wss://ws.kraken.com/v2`):
+
+- **Duration**: `4s` (`submitted=464`, `persisted=464`, `dropped=0`, `reconnects=0`, `LZ4 ratio=1.46x`, `143,368` bytes)
+- **Deterministic replay verification**: Binance synced 1,017 bid / 1,002 ask levels (`duplicates_ignored=5`, `last_update_id=104002891107`), Kraken verified 437 book/trade frames (`checksum=1488448003`, 30 bid / 31 ask levels), **`incidents=[]`** (0 sequence gaps, 0 CRC32 mismatches), exported `452` quotes, `6` trades, and `452` L2 snapshots to Project A JSONL format (`sha256=e55cd7a039321521...`).
 
 ## Non-Claim Boundary
 

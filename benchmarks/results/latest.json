@@ -6,12 +6,13 @@
     "rustc_version": "rustc 1.89.0 (29483883e 2025-08-04)",
     "build_profile": "release (--release)",
     "crate_version": "0.1.0",
-    "timestamp_utc_ns": 1796062028274470400
+    "timestamp_utc_ns": 1796063887706143000
   },
   "fixture_sha256_prefix": "07feacee4da7ff03",
   "workload_mix": "50% Binance diff (2 levels) + 50% Kraken book update (2 levels + top-10 CRC32) on seeded dual book",
-  "peak_rss_bytes": 13099008,
-  "peak_rss_mib": 12.4921875,
+  "peak_rss_bytes": 13529088,
+  "peak_rss_mib": 12.90234375,
+  "lz4_tape_compression_ratio": 1.2084384335264595,
   "full_parse_to_publish": {
     "phase_name": "full_parse_to_publish",
     "description": "Decode RawValue JSON payload + FixedPoint parse + DualVenueReducer BTreeMap update + Kraken CRC32 + TopOfBook publish",
@@ -19,38 +20,59 @@
     "warmup_runs": 2,
     "events_per_run": 10000,
     "total_measured_events": 70000,
-    "total_elapsed_ms": 207.0163,
-    "throughput_events_per_sec": 338137.62491166155,
+    "total_elapsed_ms": 94.912,
+    "throughput_events_per_sec": 737525.2865812542,
     "latency": {
       "unit": "ns_per_event",
       "sample_count": 1099,
       "sample_batch_size": 64,
-      "min_ns_per_event": 2865,
-      "p50_ns_per_event": 2929,
-      "p95_ns_per_event": 3026,
-      "p99_ns_per_event": 3701,
-      "max_ns_per_event": 5150
+      "min_ns_per_event": 1282,
+      "p50_ns_per_event": 1334,
+      "p95_ns_per_event": 1443,
+      "p99_ns_per_event": 1973,
+      "max_ns_per_event": 2725
     },
     "final_book_digest": "5b96e10f27adc46b83546c91c9bd02a86a9c87633f73f25f578730eb446cb80f"
   },
   "in_memory_book_mutation": {
     "phase_name": "in_memory_book_mutation",
-    "description": "Pre-parsed FixedPoint BTreeMap apply_side_updates + Kraken top-10 CRC32 check + TopOfBook publish (no JSON parse/IO)",
+    "description": "Zero-alloc Copy BookLevel BTreeMap apply_side_slice + streaming Kraken top-10 CRC32 + TopOfBook publish (no JSON parse/IO)",
     "runs": 7,
     "warmup_runs": 2,
     "events_per_run": 10000,
     "total_measured_events": 70000,
-    "total_elapsed_ms": 150.1588,
-    "throughput_events_per_sec": 466173.14469748025,
+    "total_elapsed_ms": 33.8915,
+    "throughput_events_per_sec": 2065414.6319873715,
     "latency": {
       "unit": "ns_per_event",
       "sample_count": 1099,
       "sample_batch_size": 64,
-      "min_ns_per_event": 1950,
-      "p50_ns_per_event": 2104,
-      "p95_ns_per_event": 2248,
-      "p99_ns_per_event": 3512,
-      "max_ns_per_event": 4195
+      "min_ns_per_event": 440,
+      "p50_ns_per_event": 475,
+      "p95_ns_per_event": 537,
+      "p99_ns_per_event": 657,
+      "max_ns_per_event": 814
+    },
+    "final_book_digest": "5b96e10f27adc46b83546c91c9bd02a86a9c87633f73f25f578730eb446cb80f"
+  },
+  "streaming_lz4_tape_replay": {
+    "phase_name": "streaming_lz4_tape_replay",
+    "description": "O(1) TapeStream LZ4 v2 file read + CRC32 verify + RawValue decode + DualVenueReducer replay",
+    "runs": 7,
+    "warmup_runs": 2,
+    "events_per_run": 10000,
+    "total_measured_events": 70000,
+    "total_elapsed_ms": 115.3167,
+    "throughput_events_per_sec": 607023.9609700937,
+    "latency": {
+      "unit": "ns_per_event",
+      "sample_count": 7,
+      "sample_batch_size": 10000,
+      "min_ns_per_event": 1571,
+      "p50_ns_per_event": 1672,
+      "p95_ns_per_event": 1686,
+      "p99_ns_per_event": 1686,
+      "max_ns_per_event": 1721
     },
     "final_book_digest": "5b96e10f27adc46b83546c91c9bd02a86a9c87633f73f25f578730eb446cb80f"
   }
