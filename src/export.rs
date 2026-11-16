@@ -4,10 +4,10 @@ use std::path::Path;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::adapter::{VenueEvent, decode_record_payload};
+use crate::adapter::{VenueEvent, decode_record_events};
 use crate::error::RecorderError;
 use crate::reducer::{DualVenueReducer, OrderBook};
-use crate::tape::TapeStream;
+use crate::tape::UnifiedTapeStream;
 use crate::types::{BookValidity, Venue};
 
 #[derive(Debug, Serialize)]
@@ -176,7 +176,7 @@ pub fn export_for_workstation(
     let mut trades_writer = BufWriter::new(std::fs::File::create(out.join("market_trades.jsonl"))?);
     let mut l2_writer = BufWriter::new(std::fs::File::create(out.join("l2_snapshots.jsonl"))?);
 
-    let mut stream = TapeStream::open(tape_path, 0)?;
+    let mut stream = UnifiedTapeStream::open(tape_path, 0)?;
     let mut reducer = DualVenueReducer::new(instrument);
 
     let mut q_idx = 0usize;
@@ -185,42 +185,52 @@ pub fn export_for_workstation(
 
     for item in &mut stream {
         let rec = item?;
-        let event = decode_record_payload(rec.venue, rec.channel, &rec.raw_bytes)?;
+        if rec.instrument != instrument {
+            continue;
+        }
+        let events = decode_record_events(rec.venue, rec.channel, &rec.raw_bytes)?;
 
         let receipt_ms = rec.receipt_ns / 1_000_000;
         let event_ms = rec.venue_time_ns.map_or(receipt_ms, |ns| ns / 1_000_000);
 
-        if let VenueEvent::MarketTrade {
-            trade_id,
-            price,
-            qty,
-            aggressor_sell,
-            event_time_ms,
-        } = &event
-        {
-            t_idx += 1;
-            let tr = WorkstationMarketTrade {
-                trade_id: trade_id.clone(),
-                venue: export_venue_name(rec.venue),
-                instrument: instrument.to_string(),
-                price: price.format_canonical(),
-                quantity: qty.format_canonical(),
-                aggressor_side: if *aggressor_sell { "SELL" } else { "BUY" },
-                event_time_ms: if *event_time_ms > 0 {
-                    *event_time_ms
-                } else {
-                    event_ms
-                },
-                receipt_time_ms: receipt_ms,
-                ingestion_seq: rec.capture_ordinal,
-            };
-            serde_json::to_writer(&mut trades_writer, &tr)?;
-            trades_writer.write_all(b"\n")?;
-            reducer.apply_event(&rec, event);
-            continue;
+        let mut handled_book_update = false;
+        for event in events {
+            if let VenueEvent::MarketTrade {
+                trade_id,
+                price,
+                qty,
+                aggressor_sell,
+                event_time_ms,
+            } = &event
+            {
+                t_idx += 1;
+                let tr = WorkstationMarketTrade {
+                    trade_id: trade_id.clone(),
+                    venue: export_venue_name(rec.venue),
+                    instrument: instrument.to_string(),
+                    price: price.format_canonical(),
+                    quantity: qty.format_canonical(),
+                    aggressor_side: if *aggressor_sell { "SELL" } else { "BUY" },
+                    event_time_ms: if *event_time_ms > 0 {
+                        *event_time_ms
+                    } else {
+                        event_ms
+                    },
+                    receipt_time_ms: receipt_ms,
+                    ingestion_seq: rec.capture_ordinal,
+                };
+                serde_json::to_writer(&mut trades_writer, &tr)?;
+                trades_writer.write_all(b"\n")?;
+                reducer.apply_event(&rec, event);
+            } else {
+                handled_book_update = true;
+                reducer.apply_event(&rec, event);
+            }
         }
 
-        reducer.apply_event(&rec, event);
+        if !handled_book_update {
+            continue;
+        }
 
         let (book, valid, updated_ord) = match rec.venue {
             Venue::Binance => (

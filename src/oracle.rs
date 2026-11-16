@@ -148,6 +148,12 @@ impl SlowReferenceOracle {
                 self.binance.apply_updates(true, bids);
                 self.binance.apply_updates(false, asks);
                 self.binance.last_update_id = Some(final_update_id);
+                let top = self.binance.top_of_book();
+                if let (Some(b), Some(a)) = (top.bid_price, top.ask_price)
+                    && b >= a
+                {
+                    self.binance.valid = false;
+                }
             }
             VenueEvent::KrakenBook {
                 is_snapshot,
@@ -161,6 +167,12 @@ impl SlowReferenceOracle {
                     self.kraken.apply_updates(true, bids);
                     self.kraken.apply_updates(false, asks);
                     self.kraken.valid = compute_slow_kraken_crc32(&self.kraken) == checksum;
+                    let top = self.kraken.top_of_book();
+                    if let (Some(b), Some(a)) = (top.bid_price, top.ask_price)
+                        && b >= a
+                    {
+                        self.kraken.valid = false;
+                    }
                     return;
                 }
                 if !self.kraken.valid {
@@ -170,6 +182,13 @@ impl SlowReferenceOracle {
                 self.kraken.apply_updates(false, asks);
                 if compute_slow_kraken_crc32(&self.kraken) != checksum {
                     self.kraken.valid = false;
+                } else {
+                    let top = self.kraken.top_of_book();
+                    if let (Some(b), Some(a)) = (top.bid_price, top.ask_price)
+                        && b >= a
+                    {
+                        self.kraken.valid = false;
+                    }
                 }
             }
             VenueEvent::MarketTrade { .. } => {}

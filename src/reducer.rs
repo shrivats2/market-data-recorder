@@ -12,6 +12,7 @@ use crate::types::{
 };
 
 const MAX_BINANCE_BUFFER: usize = 4096;
+pub const MAX_BOOK_LEVELS_PER_SIDE: usize = 4096;
 
 #[derive(Debug, Clone)]
 pub struct OrderBook {
@@ -51,6 +52,16 @@ impl OrderBook {
             } else {
                 self.asks.insert(lvl.price, lvl);
             }
+        }
+        self.trim_outer_levels();
+    }
+
+    pub fn trim_outer_levels(&mut self) {
+        while self.bids.len() > MAX_BOOK_LEVELS_PER_SIDE {
+            let _ = self.bids.pop_last();
+        }
+        while self.asks.len() > MAX_BOOK_LEVELS_PER_SIDE {
+            let _ = self.asks.pop_last();
         }
     }
 
@@ -415,9 +426,9 @@ impl DualVenueReducer {
         // drop u <= snapshot_id; first bridge must satisfy U <= snapshot_id + 1 <= u.
         let buffered = std::mem::take(&mut self.binance.buffered);
         if buffered.is_empty() {
-            // If book had no open incident (initial clean snapshot), keep pending bridge or valid snapshot
             if self.binance.active_incident_idx.is_none() {
                 self.binance.validity = BookValidity::Valid;
+                self.check_binance_not_crossed(record);
             }
             return;
         }
@@ -439,6 +450,7 @@ impl DualVenueReducer {
                     self.binance.last_ordinal = Some(record.capture_ordinal);
                     self.binance.validity = BookValidity::Valid;
                     self.close_binance_incident(record);
+                    self.check_binance_not_crossed(record);
                 } else {
                     self.binance.awaiting_bridge_for_snapshot = None;
                     self.mark_binance_invalid(
@@ -504,6 +516,7 @@ impl DualVenueReducer {
                 self.binance.last_ordinal = Some(record.capture_ordinal);
                 self.binance.validity = BookValidity::Valid;
                 self.close_binance_incident(record);
+                self.check_binance_not_crossed(record);
                 return;
             } else {
                 self.binance.awaiting_bridge_for_snapshot = None;
@@ -552,6 +565,7 @@ impl DualVenueReducer {
         self.binance.last_update_id = Some(final_u);
         self.binance.last_receipt_ns = Some(record.receipt_ns);
         self.binance.last_ordinal = Some(record.capture_ordinal);
+        self.check_binance_not_crossed(record);
     }
 
     fn apply_kraken_book(
@@ -573,6 +587,7 @@ impl DualVenueReducer {
             if actual == checksum {
                 self.kraken.validity = BookValidity::Valid;
                 self.close_kraken_incident(record);
+                self.check_kraken_not_crossed(record);
             } else {
                 self.mark_kraken_invalid(
                     record,
@@ -604,6 +619,38 @@ impl DualVenueReducer {
                 InvalidReason::ChecksumMismatch {
                     expected: checksum,
                     actual,
+                },
+            );
+        } else {
+            self.check_kraken_not_crossed(record);
+        }
+    }
+
+    fn check_binance_not_crossed(&mut self, record: &TapeRecord) {
+        let top = self.binance.book.top_of_book();
+        if let (Some(bid), Some(ask)) = (top.bid_price, top.ask_price)
+            && bid >= ask
+        {
+            self.mark_binance_invalid(
+                record,
+                InvalidReason::CrossedBook {
+                    best_bid: bid,
+                    best_ask: ask,
+                },
+            );
+        }
+    }
+
+    fn check_kraken_not_crossed(&mut self, record: &TapeRecord) {
+        let top = self.kraken.book.top_of_book();
+        if let (Some(bid), Some(ask)) = (top.bid_price, top.ask_price)
+            && bid >= ask
+        {
+            self.mark_kraken_invalid(
+                record,
+                InvalidReason::CrossedBook {
+                    best_bid: bid,
+                    best_ask: ask,
                 },
             );
         }

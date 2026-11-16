@@ -2,7 +2,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use crate::error::RecorderError;
-use crate::types::{BookLevel, Channel, CompactToken, FixedPoint, Venue};
+use crate::types::{BookLevel, Channel, CompactToken, FixedPoint, Venue, parse_rfc3339_ns};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VenueEvent {
@@ -120,6 +120,7 @@ struct RawKrakenTradeItem<'a> {
     side: String,
     trade_id: u64,
     timestamp_ms: Option<u64>,
+    timestamp: Option<&'a str>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -190,11 +191,13 @@ fn parse_kraken_levels(raw_levels: &[RawKrakenLevel<'_>]) -> Result<Vec<BookLeve
     Ok(out)
 }
 
-pub fn decode_record_payload(
+/// Decodes all events contained in a captured payload (supports batched Kraken `data[]` items
+/// and extracts RFC3339 trade timestamps when `timestamp_ms` is absent).
+pub fn decode_record_events(
     venue: Venue,
     channel: Channel,
     raw_bytes: &[u8],
-) -> Result<VenueEvent, RecorderError> {
+) -> Result<Vec<VenueEvent>, RecorderError> {
     match (venue, channel) {
         (Venue::Binance, Channel::BinanceSnapshot) => {
             let parsed: RawBinanceSnapshot<'_> =
@@ -202,11 +205,11 @@ pub fn decode_record_payload(
                     venue: "binance",
                     message: e.to_string(),
                 })?;
-            Ok(VenueEvent::BinanceSnapshot {
+            Ok(vec![VenueEvent::BinanceSnapshot {
                 last_update_id: parsed.last_update_id,
                 bids: parse_pair_levels(&parsed.bids, "binance")?,
                 asks: parse_pair_levels(&parsed.asks, "binance")?,
-            })
+            }])
         }
         (Venue::Binance, Channel::BinanceDiff) => {
             let parsed: RawBinanceDiff<'_> =
@@ -223,13 +226,13 @@ pub fn decode_record_payload(
                     ),
                 });
             }
-            Ok(VenueEvent::BinanceDiff {
+            Ok(vec![VenueEvent::BinanceDiff {
                 event_time_ms: parsed.event_time_ms,
                 first_update_id: parsed.first_update_id,
                 final_update_id: parsed.final_update_id,
                 bids: parse_pair_levels(&parsed.b, "binance")?,
                 asks: parse_pair_levels(&parsed.a, "binance")?,
-            })
+            }])
         }
         (Venue::Binance, Channel::BinanceTrade) => {
             let parsed: RawBinanceTrade<'_> =
@@ -239,13 +242,13 @@ pub fn decode_record_payload(
                 })?;
             let price = FixedPoint::parse(extract_token_slice(parsed.price, "binance")?)?;
             let qty = FixedPoint::parse(extract_token_slice(parsed.qty, "binance")?)?;
-            Ok(VenueEvent::MarketTrade {
+            Ok(vec![VenueEvent::MarketTrade {
                 trade_id: format!("BN-TRD-{}", parsed.trade_id),
                 price,
                 qty,
                 aggressor_sell: parsed.is_buyer_maker,
                 event_time_ms: parsed.trade_time_ms.or(parsed.event_time_ms).unwrap_or(0),
-            })
+            }])
         }
         (Venue::Kraken, Channel::KrakenBook) => {
             let parsed: RawKrakenEnvelope<'_> =
@@ -259,13 +262,12 @@ pub fn decode_record_payload(
                     message: format!("unexpected channel '{}'", parsed.channel),
                 });
             }
-            let data = parsed
-                .data
-                .first()
-                .ok_or_else(|| RecorderError::AdapterParse {
+            if parsed.data.is_empty() {
+                return Err(RecorderError::AdapterParse {
                     venue: "kraken",
                     message: "missing book data item".into(),
-                })?;
+                });
+            }
             let is_snapshot = match parsed.msg_type.as_str() {
                 "snapshot" => true,
                 "update" => false,
@@ -276,12 +278,16 @@ pub fn decode_record_payload(
                     });
                 }
             };
-            Ok(VenueEvent::KrakenBook {
-                is_snapshot,
-                bids: parse_kraken_levels(data.bids.as_deref().unwrap_or(&[]))?,
-                asks: parse_kraken_levels(data.asks.as_deref().unwrap_or(&[]))?,
-                checksum: data.checksum,
-            })
+            let mut out = Vec::with_capacity(parsed.data.len());
+            for data in parsed.data {
+                out.push(VenueEvent::KrakenBook {
+                    is_snapshot,
+                    bids: parse_kraken_levels(data.bids.as_deref().unwrap_or(&[]))?,
+                    asks: parse_kraken_levels(data.asks.as_deref().unwrap_or(&[]))?,
+                    checksum: data.checksum,
+                });
+            }
+            Ok(out)
         }
         (Venue::Kraken, Channel::KrakenTrade) => {
             let parsed: RawKrakenTradeEnvelope<'_> =
@@ -295,34 +301,59 @@ pub fn decode_record_payload(
                     message: format!("unexpected channel '{}'", parsed.channel),
                 });
             }
-            let data = parsed
-                .data
-                .first()
-                .ok_or_else(|| RecorderError::AdapterParse {
+            if parsed.data.is_empty() {
+                return Err(RecorderError::AdapterParse {
                     venue: "kraken",
                     message: "missing trade item".into(),
-                })?;
-            let price = FixedPoint::parse(extract_token_slice(data.price, "kraken")?)?;
-            let qty = FixedPoint::parse(extract_token_slice(data.qty, "kraken")?)?;
-            Ok(VenueEvent::MarketTrade {
-                trade_id: format!("KR-TRD-{}", data.trade_id),
-                price,
-                qty,
-                aggressor_sell: data.side == "sell",
-                event_time_ms: data.timestamp_ms.unwrap_or(0),
-            })
+                });
+            }
+            let mut out = Vec::with_capacity(parsed.data.len());
+            for data in parsed.data {
+                let price = FixedPoint::parse(extract_token_slice(data.price, "kraken")?)?;
+                let qty = FixedPoint::parse(extract_token_slice(data.qty, "kraken")?)?;
+                let event_time_ms = data
+                    .timestamp_ms
+                    .or_else(|| {
+                        data.timestamp
+                            .and_then(parse_rfc3339_ns)
+                            .map(|ns| ns / 1_000_000)
+                    })
+                    .unwrap_or(0);
+                out.push(VenueEvent::MarketTrade {
+                    trade_id: format!("KR-TRD-{}", data.trade_id),
+                    price,
+                    qty,
+                    aggressor_sell: data.side == "sell",
+                    event_time_ms,
+                });
+            }
+            Ok(out)
         }
         (_, Channel::IngestionLoss) => {
             let loss: RawIngestionLoss = serde_json::from_slice(raw_bytes)?;
-            Ok(VenueEvent::IngestionLoss {
+            Ok(vec![VenueEvent::IngestionLoss {
                 dropped_count: loss.dropped_count,
                 first_ordinal: loss.first_ordinal,
                 last_ordinal: loss.last_ordinal,
-            })
+            }])
         }
         (v, c) => Err(RecorderError::AdapterParse {
             venue: v.as_str(),
             message: format!("channel {c:?} is invalid for venue {v}"),
         }),
     }
+}
+
+pub fn decode_record_payload(
+    venue: Venue,
+    channel: Channel,
+    raw_bytes: &[u8],
+) -> Result<VenueEvent, RecorderError> {
+    decode_record_events(venue, channel, raw_bytes)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| RecorderError::AdapterParse {
+            venue: venue.as_str(),
+            message: "empty decoded event payload".into(),
+        })
 }

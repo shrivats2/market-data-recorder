@@ -309,6 +309,78 @@ pub enum InvalidReason {
         age_ms: u64,
         threshold_ms: u64,
     },
+    CrossedBook {
+        best_bid: FixedPoint,
+        best_ask: FixedPoint,
+    },
+}
+
+/// Zero-dependency UTC RFC3339 / ISO-8601 parser (`YYYY-MM-DDTHH:MM:SS[.fff][Z|+00:00]`) -> UTC ns.
+pub fn parse_rfc3339_ns(ts: &str) -> Option<u64> {
+    let s = ts.trim();
+    if s.len() < 19 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes.get(4) != Some(&b'-')
+        || bytes.get(7) != Some(&b'-')
+        || (bytes.get(10) != Some(&b'T') && bytes.get(10) != Some(&b't'))
+        || bytes.get(13) != Some(&b':')
+        || bytes.get(16) != Some(&b':')
+    {
+        return None;
+    }
+
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: i64 = s[5..7].parse().ok()?;
+    let day: i64 = s[8..10].parse().ok()?;
+    let hour: u64 = s[11..13].parse().ok()?;
+    let min: u64 = s[14..16].parse().ok()?;
+    let sec: u64 = s[17..19].parse().ok()?;
+
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+
+    let mut idx = 19usize;
+    let mut subsec_ns = 0u64;
+    if bytes.get(idx) == Some(&b'.') {
+        idx += 1;
+        let frac_start = idx;
+        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        let frac = &s[frac_start..idx];
+        if !frac.is_empty() {
+            let take = frac.len().min(9);
+            let mut val: u64 = frac[..take].parse().ok()?;
+            for _ in take..9 {
+                val *= 10;
+            }
+            subsec_ns = val;
+        }
+    }
+
+    let tz = s[idx..].trim();
+    if tz != "Z" && tz != "z" && tz != "+00:00" && tz != "-00:00" {
+        return None;
+    }
+
+    // Howard Hinnant civil_from_days inverted (days since 1970-01-01)
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    if days < 0 {
+        return None;
+    }
+
+    let secs = (days as u64)
+        .checked_mul(86_400)?
+        .checked_add(hour * 3_600 + min * 60 + sec)?;
+    secs.checked_mul(1_000_000_000)?.checked_add(subsec_ns)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

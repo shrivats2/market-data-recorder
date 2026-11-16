@@ -2,11 +2,11 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::adapter::decode_record_payload;
+use crate::adapter::decode_record_events;
 use crate::checkpoint::ReplayCheckpoint;
 use crate::error::RecorderError;
 use crate::reducer::{BinanceBookState, DualVenueReducer, KrakenBookState};
-use crate::tape::TapeStream;
+use crate::tape::UnifiedTapeStream;
 use crate::types::{BookValidity, FIXED_SCALE, Incident, InvalidReason, TopOfBook, Venue};
 
 pub const DEFAULT_STALENESS_THRESHOLD_MS: u64 = 1_000;
@@ -120,6 +120,9 @@ fn format_invalid_reason(reason: &InvalidReason) -> String {
             age_ms,
             threshold_ms,
         } => format!("stale_book(age={age_ms}ms > {threshold_ms}ms)"),
+        InvalidReason::CrossedBook { best_bid, best_ask } => {
+            format!("crossed_book(bid={best_bid} >= ask={best_ask})")
+        }
     }
 }
 
@@ -300,7 +303,7 @@ pub fn replay_tape(
         None => (DualVenueReducer::new(instrument), 0, None),
     };
 
-    let mut stream = TapeStream::open(&tape_path, start_offset)?;
+    let mut stream = UnifiedTapeStream::open(&tape_path, start_offset)?;
     let mut records_replayed = 0usize;
     for item in &mut stream {
         let rec = item?;
@@ -311,8 +314,13 @@ pub fn replay_tape(
                 _ => {}
             }
         }
-        let event = decode_record_payload(rec.venue, rec.channel, &rec.raw_bytes)?;
-        reducer.apply_event(&rec, event);
+        if rec.instrument != instrument {
+            continue;
+        }
+        let events = decode_record_events(rec.venue, rec.channel, &rec.raw_bytes)?;
+        for event in events {
+            reducer.apply_event(&rec, event);
+        }
         records_replayed += 1;
     }
     let stats = stream.finish_stats();
