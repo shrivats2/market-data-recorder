@@ -9,8 +9,11 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::task::JoinHandle;
 
 use crate::error::RecorderError;
-use crate::tape::{TapeWriter, now_utc_ns};
+use crate::tape::{TapeSink, now_utc_ns};
 use crate::types::{Channel, Venue};
+
+pub const DEFAULT_FLUSH_BATCH_RECORDS: usize = 256;
+pub const DEFAULT_FLUSH_INTERVAL_MS: u64 = 500;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboundFrame {
@@ -80,6 +83,7 @@ pub struct CaptureStats {
     pub submitted_frames: u64,
     pub persisted_frames: u64,
     pub persisted_loss_markers: u64,
+    pub periodic_flushes: u64,
     pub dropped_frames: u64,
     pub binance_dropped_frames: u64,
     pub kraken_dropped_frames: u64,
@@ -124,8 +128,7 @@ impl PendingLossWindow {
     }
 }
 
-/// Thread-safe cloneable ingress handle routing Binance and Kraken frames into separate bounded queues
-/// so bursts on one exchange never cause backpressure or loss on the peer venue.
+/// Thread-safe cloneable ingress handle routing Binance and Kraken frames into separate bounded queues.
 #[derive(Clone)]
 pub struct CaptureIngress {
     binance_tx: mpsc::Sender<InboundFrame>,
@@ -190,12 +193,15 @@ pub fn start_bounded_capture(
     queue_capacity_per_venue: usize,
     consumer_step_delay: Option<Duration>,
 ) -> Result<(CaptureIngress, CaptureHandle), RecorderError> {
-    start_bounded_capture_with_delays(
+    start_bounded_capture_with_options(
         tape_path,
         manifest_path,
         queue_capacity_per_venue,
         consumer_step_delay,
         consumer_step_delay,
+        None,
+        DEFAULT_FLUSH_BATCH_RECORDS,
+        Duration::from_millis(DEFAULT_FLUSH_INTERVAL_MS),
     )
 }
 
@@ -206,16 +212,39 @@ pub fn start_bounded_capture_with_delays(
     binance_step_delay: Option<Duration>,
     kraken_step_delay: Option<Duration>,
 ) -> Result<(CaptureIngress, CaptureHandle), RecorderError> {
+    start_bounded_capture_with_options(
+        tape_path,
+        manifest_path,
+        queue_capacity_per_venue,
+        binance_step_delay,
+        kraken_step_delay,
+        None,
+        DEFAULT_FLUSH_BATCH_RECORDS,
+        Duration::from_millis(DEFAULT_FLUSH_INTERVAL_MS),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn start_bounded_capture_with_options(
+    tape_or_dir: impl AsRef<Path>,
+    manifest_path: impl AsRef<Path>,
+    queue_capacity_per_venue: usize,
+    binance_step_delay: Option<Duration>,
+    kraken_step_delay: Option<Duration>,
+    max_segment_bytes: Option<u64>,
+    flush_batch_records: usize,
+    flush_interval: Duration,
+) -> Result<(CaptureIngress, CaptureHandle), RecorderError> {
     if queue_capacity_per_venue == 0 {
         return Err(RecorderError::InvalidArgument(
             "bounded capture queue_capacity_per_venue must be >= 1".into(),
         ));
     }
 
-    let mut writer = TapeWriter::open_or_create(tape_path, manifest_path)?;
-    let session_id = writer.session_id();
-    let recovered_torn_bytes = writer.recovered_torn_bytes();
-    let used_fast_tail_recovery = writer.used_fast_tail_recovery();
+    let mut sink = TapeSink::open(tape_or_dir, manifest_path, max_segment_bytes)?;
+    let session_id = sink.session_id();
+    let recovered_torn_bytes = sink.recovered_torn_bytes();
+    let used_fast_tail_recovery = sink.used_fast_tail_recovery();
 
     let (binance_tx, mut binance_rx) = mpsc::channel::<InboundFrame>(queue_capacity_per_venue);
     let (kraken_tx, mut kraken_rx) = mpsc::channel::<InboundFrame>(queue_capacity_per_venue);
@@ -226,18 +255,30 @@ pub fn start_bounded_capture_with_delays(
 
     let b_loss_reader = Arc::clone(&binance_loss);
     let k_loss_reader = Arc::clone(&kraken_loss);
+    let flush_batch = flush_batch_records.max(1);
 
     let join = tokio::spawn(async move {
         let mut persisted_frames = 0u64;
         let mut persisted_loss_markers = 0u64;
+        let mut periodic_flushes = 0u64;
+        let mut unflushed = 0usize;
         let mut binance_dropped = 0u64;
         let mut kraken_dropped = 0u64;
         let mut dropped_intervals = Vec::new();
         let mut binance_open = true;
         let mut kraken_open = true;
+        let mut tick = tokio::time::interval(flush_interval.max(Duration::from_millis(20)));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         while binance_open || kraken_open {
             tokio::select! {
+                _ = tick.tick() => {
+                    if unflushed > 0 {
+                        sink.flush()?;
+                        unflushed = 0;
+                        periodic_flushes += 1;
+                    }
+                }
                 maybe_b = recv_if_open(binance_open, &mut binance_rx) => {
                     match maybe_b {
                         Some(frame) => {
@@ -245,12 +286,13 @@ pub fn start_bounded_capture_with_delays(
                                 tokio::time::sleep(delay).await;
                             }
                             if let Some(loss) = drain_pending_loss(&b_loss_reader) {
-                                write_loss_record(&mut writer, Venue::Binance, &loss)?;
+                                write_loss_record(&mut sink, Venue::Binance, &loss)?;
                                 persisted_loss_markers += 1;
                                 binance_dropped += loss.0;
                                 dropped_intervals.push((Venue::Binance, loss.1, loss.2));
+                                unflushed += 1;
                             }
-                            writer.append(
+                            sink.append_fast(
                                 frame.venue,
                                 frame.channel,
                                 &frame.instrument,
@@ -259,11 +301,17 @@ pub fn start_bounded_capture_with_delays(
                                 &frame.raw_bytes,
                             )?;
                             persisted_frames += 1;
+                            unflushed += 1;
+                            if unflushed >= flush_batch {
+                                sink.flush()?;
+                                unflushed = 0;
+                                periodic_flushes += 1;
+                            }
                         }
                         None => {
                             binance_open = false;
                             if let Some(loss) = drain_pending_loss(&b_loss_reader) {
-                                write_loss_record(&mut writer, Venue::Binance, &loss)?;
+                                write_loss_record(&mut sink, Venue::Binance, &loss)?;
                                 persisted_loss_markers += 1;
                                 binance_dropped += loss.0;
                                 dropped_intervals.push((Venue::Binance, loss.1, loss.2));
@@ -278,12 +326,13 @@ pub fn start_bounded_capture_with_delays(
                                 tokio::time::sleep(delay).await;
                             }
                             if let Some(loss) = drain_pending_loss(&k_loss_reader) {
-                                write_loss_record(&mut writer, Venue::Kraken, &loss)?;
+                                write_loss_record(&mut sink, Venue::Kraken, &loss)?;
                                 persisted_loss_markers += 1;
                                 kraken_dropped += loss.0;
                                 dropped_intervals.push((Venue::Kraken, loss.1, loss.2));
+                                unflushed += 1;
                             }
-                            writer.append(
+                            sink.append_fast(
                                 frame.venue,
                                 frame.channel,
                                 &frame.instrument,
@@ -292,11 +341,17 @@ pub fn start_bounded_capture_with_delays(
                                 &frame.raw_bytes,
                             )?;
                             persisted_frames += 1;
+                            unflushed += 1;
+                            if unflushed >= flush_batch {
+                                sink.flush()?;
+                                unflushed = 0;
+                                periodic_flushes += 1;
+                            }
                         }
                         None => {
                             kraken_open = false;
                             if let Some(loss) = drain_pending_loss(&k_loss_reader) {
-                                write_loss_record(&mut writer, Venue::Kraken, &loss)?;
+                                write_loss_record(&mut sink, Venue::Kraken, &loss)?;
                                 persisted_loss_markers += 1;
                                 kraken_dropped += loss.0;
                                 dropped_intervals.push((Venue::Kraken, loss.1, loss.2));
@@ -307,8 +362,8 @@ pub fn start_bounded_capture_with_delays(
             }
         }
 
-        writer.flush()?;
-        let last_capture_ordinal = writer.next_capture_ordinal().saturating_sub(1);
+        sink.flush()?;
+        let last_capture_ordinal = sink.next_capture_ordinal().saturating_sub(1);
 
         Ok(CaptureStats {
             session_id,
@@ -316,13 +371,14 @@ pub fn start_bounded_capture_with_delays(
             submitted_frames: 0,
             persisted_frames,
             persisted_loss_markers,
+            periodic_flushes,
             dropped_frames: binance_dropped + kraken_dropped,
             binance_dropped_frames: binance_dropped,
             kraken_dropped_frames: kraken_dropped,
             dropped_intervals,
             recovered_torn_bytes,
             used_fast_tail_recovery,
-            final_durable_offset: writer.durable_offset(),
+            final_durable_offset: sink.durable_offset(),
             last_capture_ordinal,
         })
     });
@@ -361,7 +417,7 @@ fn drain_pending_loss(pending: &Arc<Mutex<PendingLossWindow>>) -> Option<(u64, u
 }
 
 fn write_loss_record(
-    writer: &mut TapeWriter,
+    sink: &mut TapeSink,
     venue: Venue,
     loss: &(u64, u64, u64, String),
 ) -> Result<(), RecorderError> {
@@ -377,7 +433,7 @@ fn write_loss_record(
     } else {
         instrument.as_str()
     };
-    writer.append(
+    sink.append_fast(
         venue,
         Channel::IngestionLoss,
         inst,
