@@ -10,7 +10,7 @@ use crate::error::RecorderError;
 use crate::query::kraken_official_worked_example_json;
 use crate::reducer::{DualVenueReducer, OrderBook};
 use crate::tape::{TapeRecord, TapeStream, TapeWriter, now_utc_ns};
-use crate::types::{BookLevel, Channel, Venue};
+use crate::types::{BookLevel, Channel, CompactToken, FixedPoint, Venue};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BenchEnvironment {
@@ -59,6 +59,8 @@ pub struct BenchmarkSuiteReport {
     pub lz4_tape_compression_ratio: f64,
     pub full_parse_to_publish: BenchPhaseReport,
     pub in_memory_book_mutation: BenchPhaseReport,
+    pub heavy_50level_on_1000deep: BenchPhaseReport,
+    pub zero_alloc_tape_append: BenchPhaseReport,
     pub streaming_lz4_tape_replay: BenchPhaseReport,
 }
 
@@ -470,17 +472,23 @@ pub fn run_benchmark_suite(
         final_book_digest: final_mut_digest,
     };
 
-    // Phase 3: Write LZ4-compressed v2 tape once, then benchmark O(1) streaming decode + reduce replay
+    // Phase 3: Zero-allocation scratch-buffer append_fast to LZ4 v2 tape, then O(1) streaming replay
     let bench_dir = std::env::temp_dir().join(format!("mdr-bench-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&bench_dir);
     let tape_path = bench_dir.join("bench.tape");
     let manifest_path = bench_dir.join("bench_manifest.json");
     let _ = std::fs::remove_file(&tape_path);
     let _ = std::fs::remove_file(&manifest_path);
-    {
+
+    let mut append_samples = Vec::with_capacity(runs);
+    let mut append_total_ns = 0u128;
+    for run_idx in 0..(1 + runs) {
+        let _ = std::fs::remove_file(&tape_path);
+        let _ = std::fs::remove_file(&manifest_path);
         let mut writer = TapeWriter::open_or_create(&tape_path, &manifest_path)?;
+        let t0 = Instant::now();
         for item in &prepared {
-            writer.append(
+            writer.append_fast(
                 item.record.venue,
                 item.record.channel,
                 &item.record.instrument,
@@ -490,7 +498,26 @@ pub fn run_benchmark_suite(
             )?;
         }
         writer.flush()?;
+        let elapsed_ns = t0.elapsed().as_nanos();
+        if run_idx >= 1 {
+            append_total_ns += elapsed_ns;
+            append_samples.push((elapsed_ns / events_per_run as u128) as u64);
+        }
     }
+
+    let append_elapsed_sec = append_total_ns as f64 / 1_000_000_000.0;
+    let zero_alloc_tape_append = BenchPhaseReport {
+        phase_name: "zero_alloc_tape_append",
+        description: "Scratch-reusing LZ4 v2 append_fast + CRC32 + sparse .idx + flush per run",
+        runs,
+        warmup_runs: 1,
+        events_per_run,
+        total_measured_events,
+        total_elapsed_ms: append_total_ns as f64 / 1_000_000.0,
+        throughput_events_per_sec: (total_measured_events as f64) / append_elapsed_sec.max(1e-9),
+        latency: build_latency_distribution(append_samples, events_per_run),
+        final_book_digest: full_parse_to_publish.final_book_digest.clone(),
+    };
 
     let mut tape_samples = Vec::with_capacity(runs);
     let mut tape_total_ns = 0u128;
@@ -535,20 +562,120 @@ pub fn run_benchmark_suite(
         final_book_digest: final_tape_digest,
     };
 
+    // Phase 4: Heavy realistic burst: 50-level batch mutations (25 bid + 25 ask) across a 1000-level deep book
+    let heavy_events = (events_per_run / 10).max(200);
+    let (heavy_base_book, heavy_batches) = build_heavy_1000deep_workload(heavy_events)?;
+    let heavy_runs = runs.clamp(1, 5);
+    let mut heavy_samples = Vec::with_capacity(heavy_runs * heavy_events);
+    let mut heavy_total_ns = 0u128;
+    let mut heavy_digest = String::new();
+    let heavy_batch_sample = 16usize.min(heavy_events);
+
+    for run_idx in 0..(1 + heavy_runs) {
+        let mut book = heavy_base_book.clone();
+        let t0_run = Instant::now();
+        for chunk in heavy_batches.chunks(heavy_batch_sample) {
+            let t0 = Instant::now();
+            for (bids, asks) in chunk {
+                book.apply_side_slice(true, bids);
+                book.apply_side_slice(false, asks);
+                black_box(book.kraken_top10_crc32());
+                black_box(book.top_of_book());
+            }
+            if run_idx >= 1 {
+                heavy_samples.push((t0.elapsed().as_nanos() / chunk.len() as u128) as u64);
+            }
+        }
+        if run_idx >= 1 {
+            heavy_total_ns += t0_run.elapsed().as_nanos();
+            heavy_digest = format!("{:08x}", book.kraken_top10_crc32());
+        }
+    }
+
+    let heavy_total_events = heavy_runs * heavy_events;
+    let heavy_elapsed_sec = heavy_total_ns as f64 / 1_000_000_000.0;
+    let heavy_50level_on_1000deep = BenchPhaseReport {
+        phase_name: "heavy_50level_on_1000deep",
+        description: "50-level BTreeMap batch mutation (25 bids + 25 asks + top-10 CRC32) on 1,000-level deep book",
+        runs: heavy_runs,
+        warmup_runs: 1,
+        events_per_run: heavy_events,
+        total_measured_events: heavy_total_events,
+        total_elapsed_ms: heavy_total_ns as f64 / 1_000_000.0,
+        throughput_events_per_sec: (heavy_total_events as f64) / heavy_elapsed_sec.max(1e-9),
+        latency: build_latency_distribution(heavy_samples, heavy_batch_sample),
+        final_book_digest: heavy_digest,
+    };
+
     let peak_rss_bytes = read_peak_rss_bytes();
     let peak_rss_mib = peak_rss_bytes.map(|b| (b as f64) / (1024.0 * 1024.0));
 
     Ok(BenchmarkSuiteReport {
         environment: env,
         fixture_sha256_prefix,
-        workload_mix: "50% Binance diff (2 levels) + 50% Kraken book update (2 levels + top-10 CRC32) on seeded dual book",
+        workload_mix: "50% Binance diff + 50% Kraken update (2-level light AND 50-level on 1000-deep heavy stress)",
         peak_rss_bytes,
         peak_rss_mib,
         lz4_tape_compression_ratio: compression_ratio,
         full_parse_to_publish,
         in_memory_book_mutation,
+        heavy_50level_on_1000deep,
+        zero_alloc_tape_append,
         streaming_lz4_tape_replay,
     })
+}
+
+type HeavyWorkload = (OrderBook, Vec<(Vec<BookLevel>, Vec<BookLevel>)>);
+
+fn build_heavy_1000deep_workload(event_count: usize) -> Result<HeavyWorkload, RecorderError> {
+    let mut book = OrderBook::new();
+    let mut seed_bids = Vec::with_capacity(1000);
+    let mut seed_asks = Vec::with_capacity(1000);
+    for lvl in 0..1000usize {
+        let bp_s = format!("{}.00", 50_000 - lvl);
+        let ap_s = format!("{}.00", 50_001 + lvl);
+        let q_s = "1.00000000";
+        seed_bids.push(BookLevel {
+            price: FixedPoint::parse(&bp_s)?,
+            price_token: CompactToken::from_str_token(&bp_s)?,
+            qty: FixedPoint::parse(q_s)?,
+            qty_token: CompactToken::from_str_token(q_s)?,
+        });
+        seed_asks.push(BookLevel {
+            price: FixedPoint::parse(&ap_s)?,
+            price_token: CompactToken::from_str_token(&ap_s)?,
+            qty: FixedPoint::parse(q_s)?,
+            qty_token: CompactToken::from_str_token(q_s)?,
+        });
+    }
+    book.apply_side_updates(true, seed_bids);
+    book.apply_side_updates(false, seed_asks);
+
+    let mut batches = Vec::with_capacity(event_count);
+    for i in 0..event_count {
+        let mut b = Vec::with_capacity(25);
+        let mut a = Vec::with_capacity(25);
+        for j in 0..25usize {
+            let offset = (i * 7 + j * 13) % 900;
+            let bp_s = format!("{}.00", 50_000 - offset);
+            let ap_s = format!("{}.00", 50_001 + offset);
+            let q_s = format!("1.{:08}", ((i + j) % 900) + 1);
+            b.push(BookLevel {
+                price: FixedPoint::parse(&bp_s)?,
+                price_token: CompactToken::from_str_token(&bp_s)?,
+                qty: FixedPoint::parse(&q_s)?,
+                qty_token: CompactToken::from_str_token(&q_s)?,
+            });
+            a.push(BookLevel {
+                price: FixedPoint::parse(&ap_s)?,
+                price_token: CompactToken::from_str_token(&ap_s)?,
+                qty: FixedPoint::parse(&q_s)?,
+                qty_token: CompactToken::from_str_token(&q_s)?,
+            });
+        }
+        batches.push((b, a));
+    }
+    Ok((book, batches))
 }
 
 fn apply_preparsed_mutation(reducer: &mut DualVenueReducer, event: &VenueEvent) {
