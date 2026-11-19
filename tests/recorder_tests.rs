@@ -1,5 +1,7 @@
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -24,11 +26,12 @@ use market_data_recorder::query::{
 };
 use market_data_recorder::reducer::{DualVenueReducer, OrderBook};
 use market_data_recorder::tape::{
-    SegmentedTapeWriter, TAPE_MAGIC, TapeRecord, TapeStream, TapeWriter, read_tape_from_offset,
+    SegmentedTapeWriter, TAPE_MAGIC, TapeRecord, TapeSink, TapeStream, TapeWriter,
+    read_sparse_index, read_tape_from_offset,
 };
 use market_data_recorder::types::{
     BookValidity, CLOCK_SAMPLING_POLICY, Channel, FixedPoint, InvalidReason, Venue,
-    kraken_checksum_token,
+    kraken_checksum_token, parse_rfc3339_ns,
 };
 
 fn mk_record(
@@ -350,8 +353,8 @@ fn per_venue_isolation_and_stale_apparent_spread_labeled_unusable() {
     let e2 = decode_record_payload(r2.venue, r2.channel, &r2.raw_bytes).unwrap();
     reducer.apply_event(&r2, e2);
 
-    // 2500ms later Binance updates bid to 45295.0 (crossing Kraken's stale ask 45285.2 by +9.8!)
-    let b_diff = br#"{"E":3500,"U":11,"u":11,"b":[["45295.0","0.5"]],"a":[["45296.0","0.5"]]}"#;
+    // 2500ms later Binance lifts old ask 45285.0 and rallies bid to 45295.0 (crossing Kraken's stale ask 45285.2 by +9.8!)
+    let b_diff = br#"{"E":3500,"U":11,"u":11,"b":[["45295.0","0.5"]],"a":[["45285.0","0"],["45296.0","0.5"]]}"#;
     let r3 = mk_record(
         3,
         700,
@@ -980,8 +983,8 @@ async fn live_ws_rest_connector_end_to_end_local_mock() {
 
     let mut cfg = LiveCaptureConfig::public_btc(tape.clone(), manifest, 1);
     cfg.duration = Duration::from_millis(350);
-    cfg.binance_ws_url = format!("ws://{b_ws_addr}");
-    cfg.binance_rest_url = format!("http://{http_addr}/api/v3/depth");
+    cfg.binance_ws_url = Some(format!("ws://{b_ws_addr}"));
+    cfg.pairs[0].binance_rest_url = Some(format!("http://{http_addr}/api/v3/depth"));
     cfg.kraken_ws_url = format!("ws://{k_ws_addr}");
 
     let report = run_live_capture(cfg).await.unwrap();
@@ -996,4 +999,219 @@ async fn live_ws_rest_connector_end_to_end_local_mock() {
     let exported =
         export_for_workstation(&tape, &export_dir, "live-mock-v1", "BTC-USDT", 2000).unwrap();
     assert!(exported.trade_count >= 2);
+}
+
+#[test]
+fn crossed_single_venue_book_rejected_and_isolated() {
+    let mut reducer = DualVenueReducer::new("BTC-USDT");
+    let k_snap = kraken_official_worked_example_json();
+    let r1 = mk_record(
+        1,
+        32,
+        1_000_000,
+        Venue::Kraken,
+        Channel::KrakenBook,
+        &k_snap,
+    );
+    let e1 = decode_record_payload(r1.venue, r1.channel, &r1.raw_bytes).unwrap();
+    reducer.apply_event(&r1, e1);
+
+    // Crossed Binance snapshot: bid 45300.0 >= ask 45285.0
+    let b_crossed = br#"{"lastUpdateId":10,"bids":[["45300.0","1.0"]],"asks":[["45285.0","1.0"]]}"#;
+    let r2 = mk_record(
+        2,
+        500,
+        2_000_000,
+        Venue::Binance,
+        Channel::BinanceSnapshot,
+        b_crossed,
+    );
+    let e2 = decode_record_payload(r2.venue, r2.channel, &r2.raw_bytes).unwrap();
+    reducer.apply_event(&r2, e2);
+
+    assert!(matches!(
+        reducer.binance.validity,
+        BookValidity::Invalid {
+            reason: InvalidReason::CrossedBook { .. },
+            ..
+        }
+    ));
+    assert_eq!(reducer.kraken.validity, BookValidity::Valid);
+    assert_eq!(reducer.incidents.len(), 1);
+}
+
+#[test]
+fn unified_multi_segment_streaming_replay_and_sparse_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let seg_dir = dir.path().join("rolled");
+    let mut sink = TapeSink::open(&seg_dir, seg_dir.join("m.json"), Some(1024)).unwrap();
+
+    let k_snap = kraken_official_worked_example_json();
+    for i in 0..16u64 {
+        sink.append_fast(
+            Venue::Kraken,
+            Channel::KrakenBook,
+            "BTC-USDT",
+            1_731_000_000_000_000_000 + i * 1_000_000,
+            None,
+            &k_snap,
+        )
+        .unwrap();
+    }
+    sink.flush().unwrap();
+    drop(sink);
+
+    let first_seg = seg_dir.join("segment_000001.tape");
+    let idx_entries = read_sparse_index(&first_seg).unwrap();
+    assert!(!idx_entries.is_empty());
+    assert_eq!(idx_entries[0].capture_ordinal, 1);
+
+    // Unified streaming replay transparently iterates all rolling segments inside seg_dir
+    let (outcome, _, _) = replay_tape(&seg_dir, "BTC-USDT", None, None, None, 2000).unwrap();
+    assert_eq!(outcome.records_replayed, 16);
+    assert_eq!(outcome.kraken.validity, BookValidity::Valid);
+}
+
+#[test]
+fn batched_kraken_trades_and_rfc3339_timestamps() {
+    let parsed_ns = parse_rfc3339_ns("2026-12-01T03:54:16.123456Z").unwrap();
+    assert_eq!(parsed_ns % 1_000_000_000, 123_456_000);
+    assert!(parsed_ns > 1_796_000_000_000_000_000);
+
+    let dir = tempfile::tempdir().unwrap();
+    let tape = dir.path().join("batch_trades.tape");
+    let manifest = dir.path().join("batch_trades.manifest.json");
+    let export_out = dir.path().join("export");
+
+    let mut w = TapeWriter::open_or_create(&tape, &manifest).unwrap();
+    // Single Kraken frame containing 2 batched trades with ISO RFC3339 strings
+    let batch_payload = br#"{"channel":"trade","type":"update","data":[{"symbol":"BTC/USD","price":"58281.7","qty":"0.01","side":"buy","trade_id":101,"timestamp":"2026-12-01T03:54:16.100Z"},{"symbol":"BTC/USD","price":"58281.6","qty":"0.02","side":"sell","trade_id":102,"timestamp":"2026-12-01T03:54:16.250Z"}]}"#;
+    w.append_fast(
+        Venue::Kraken,
+        Channel::KrakenTrade,
+        "BTC-USDT",
+        1_796_097_256_300_000_000,
+        parse_rfc3339_ns("2026-12-01T03:54:16.100Z"),
+        batch_payload,
+    )
+    .unwrap();
+    w.flush().unwrap();
+    drop(w);
+
+    let summary =
+        export_for_workstation(&tape, &export_out, "batch-trd-v1", "BTC-USDT", 1000).unwrap();
+    assert_eq!(summary.trade_count, 2);
+
+    let jsonl = std::fs::read_to_string(export_out.join("market_trades.jsonl")).unwrap();
+    let lines: Vec<&str> = jsonl.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].contains("KR-TRD-101"));
+    assert!(lines[1].contains("KR-TRD-102"));
+    assert_ne!(
+        serde_json::from_str::<serde_json::Value>(lines[0]).unwrap()["eventTimeMs"],
+        serde_json::from_str::<serde_json::Value>(lines[1]).unwrap()["eventTimeMs"]
+    );
+}
+
+#[tokio::test]
+async fn live_watchdog_auto_resnapshot_on_gap_idle_timeout_and_multi_pair() {
+    let dir = tempfile::tempdir().unwrap();
+    let tape = dir.path().join("live_watchdog.tape");
+    let manifest = dir.path().join("live_watchdog.manifest.json");
+
+    let snap_requests = Arc::new(AtomicUsize::new(0));
+    let snap_req_clone = Arc::clone(&snap_requests);
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = http_listener.accept().await {
+            let count = snap_req_clone.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            // 1st REST snapshot returns lastUpdateId=100; 2nd triggered by gap returns 200
+            let body = if count == 1 {
+                r#"{"lastUpdateId":100,"bids":[["45282.0","1.0"]],"asks":[["45286.0","1.0"]]}"#
+            } else {
+                r#"{"lastUpdateId":200,"bids":[["45290.0","1.0"]],"asks":[["45292.0","1.0"]]}"#
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    // Binance WS server: conn 1 sends bridge [99,101], gap [105,105] to trigger resnapshot, then idles to test timeout!
+    // Conn 2 sends post-resnapshot bridge [200,202] + second pair ETHUSDT diff!
+    let b_ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let b_ws_addr = b_ws_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        for conn_num in 1..=2usize {
+            if let Ok((stream, _)) = b_ws_listener.accept().await
+                && let Ok(mut ws) = accept_async(stream).await
+            {
+                if conn_num == 1 {
+                    let bridge = r#"{"stream":"btcusdt@depth@100ms","data":{"e":"depthUpdate","s":"BTCUSDT","E":1731000000010,"U":99,"u":101,"b":[["45283.5","1.2"]],"a":[["45285.2","0.8"]]}}"#;
+                    let _ = ws.send(Message::Text(bridge.into())).await;
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    let gap = r#"{"stream":"btcusdt@depth@100ms","data":{"e":"depthUpdate","s":"BTCUSDT","E":1731000000120,"U":105,"u":105,"b":[["45284.0","1.0"]],"a":[]}}"#;
+                    let _ = ws.send(Message::Text(gap.into())).await;
+                    // Go silent longer than 140ms idle_read_timeout so live client triggers timeout reconnect
+                    tokio::time::sleep(Duration::from_millis(280)).await;
+                } else {
+                    let heal = r#"{"stream":"btcusdt@depth@100ms","data":{"e":"depthUpdate","s":"BTCUSDT","E":1731000000500,"U":200,"u":202,"b":[["45291.0","1.5"]],"a":[["45292.0","1.0"]]}}"#;
+                    let _ = ws.send(Message::Text(heal.into())).await;
+                    let eth = r#"{"stream":"ethusdt@trade","data":{"e":"trade","s":"ETHUSDT","E":1731000000510,"T":1731000000510,"t":55,"p":"2850.5","q":"1.2","m":false}}"#;
+                    let _ = ws.send(Message::Text(eth.into())).await;
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+            }
+        }
+    });
+
+    let k_ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let k_ws_addr = k_ws_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = k_ws_listener.accept().await
+            && let Ok(mut ws) = accept_async(stream).await
+        {
+            let _ = tokio::time::timeout(Duration::from_millis(80), ws.next()).await;
+            let snap = String::from_utf8(kraken_official_worked_example_json()).unwrap();
+            let _ = ws.send(Message::Text(snap.into())).await;
+            tokio::time::sleep(Duration::from_millis(900)).await;
+        }
+    });
+
+    let mut cfg = LiveCaptureConfig::public_pairs(
+        tape.clone(),
+        manifest,
+        None,
+        vec!["BTC-USDT".into(), "ETH-USDT".into()],
+        1,
+    );
+    cfg.duration = Duration::from_millis(850);
+    cfg.idle_read_timeout = Duration::from_millis(140);
+    cfg.binance_ws_url = Some(format!("ws://{b_ws_addr}"));
+    cfg.pairs[0].binance_rest_url = Some(format!("http://{http_addr}/api/v3/depth"));
+    cfg.pairs[1].binance_rest_url = Some(format!("http://{http_addr}/api/v3/depth"));
+    cfg.kraken_ws_url = format!("ws://{k_ws_addr}");
+
+    let report = run_live_capture(cfg).await.unwrap();
+    assert!(report.binance_resnapshots_triggered >= 1);
+    assert!(report.binance_idle_timeouts >= 1);
+    assert!(snap_requests.load(Ordering::SeqCst) >= 2);
+
+    // Replay BTC-USDT only -> sees gap incident AND self-healed restoration, plus non-empty venue_time_ns!
+    let (btc_outcome, _, _) = replay_tape(&tape, "BTC-USDT", None, None, None, 5000).unwrap();
+    assert_eq!(btc_outcome.binance.validity, BookValidity::Valid);
+    assert!(!btc_outcome.incidents.is_empty());
+    assert!(btc_outcome.incidents[0].restored_ordinal.is_some());
+
+    // Verify ETH-USDT routed cleanly into same tape without colliding with BTC-USDT
+    let eth_export = dir.path().join("eth_export");
+    let eth_summary =
+        export_for_workstation(&tape, &eth_export, "eth-multi-v1", "ETH-USDT", 5000).unwrap();
+    assert!(eth_summary.trade_count >= 1);
 }

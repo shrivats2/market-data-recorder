@@ -6,12 +6,12 @@
     "rustc_version": "rustc 1.89.0 (29483883e 2025-08-04)",
     "build_profile": "release (--release)",
     "crate_version": "0.1.0",
-    "timestamp_utc_ns": 1796063887706143000
+    "timestamp_utc_ns": 1796077931762156600
   },
   "fixture_sha256_prefix": "07feacee4da7ff03",
-  "workload_mix": "50% Binance diff (2 levels) + 50% Kraken book update (2 levels + top-10 CRC32) on seeded dual book",
-  "peak_rss_bytes": 13529088,
-  "peak_rss_mib": 12.90234375,
+  "workload_mix": "50% Binance diff + 50% Kraken update (2-level light AND 50-level on 1000-deep heavy stress)",
+  "peak_rss_bytes": 19296256,
+  "peak_rss_mib": 18.40234375,
   "lz4_tape_compression_ratio": 1.2084384335264595,
   "full_parse_to_publish": {
     "phase_name": "full_parse_to_publish",
@@ -20,17 +20,17 @@
     "warmup_runs": 2,
     "events_per_run": 10000,
     "total_measured_events": 70000,
-    "total_elapsed_ms": 94.912,
-    "throughput_events_per_sec": 737525.2865812542,
+    "total_elapsed_ms": 94.2868,
+    "throughput_events_per_sec": 742415.6933950457,
     "latency": {
       "unit": "ns_per_event",
       "sample_count": 1099,
       "sample_batch_size": 64,
-      "min_ns_per_event": 1282,
-      "p50_ns_per_event": 1334,
-      "p95_ns_per_event": 1443,
-      "p99_ns_per_event": 1973,
-      "max_ns_per_event": 2725
+      "min_ns_per_event": 1278,
+      "p50_ns_per_event": 1328,
+      "p95_ns_per_event": 1415,
+      "p99_ns_per_event": 1814,
+      "max_ns_per_event": 2243
     },
     "final_book_digest": "5b96e10f27adc46b83546c91c9bd02a86a9c87633f73f25f578730eb446cb80f"
   },
@@ -41,17 +41,59 @@
     "warmup_runs": 2,
     "events_per_run": 10000,
     "total_measured_events": 70000,
-    "total_elapsed_ms": 33.8915,
-    "throughput_events_per_sec": 2065414.6319873715,
+    "total_elapsed_ms": 31.5146,
+    "throughput_events_per_sec": 2221192.7170263943,
     "latency": {
       "unit": "ns_per_event",
       "sample_count": 1099,
       "sample_batch_size": 64,
-      "min_ns_per_event": 440,
-      "p50_ns_per_event": 475,
-      "p95_ns_per_event": 537,
-      "p99_ns_per_event": 657,
-      "max_ns_per_event": 814
+      "min_ns_per_event": 406,
+      "p50_ns_per_event": 440,
+      "p95_ns_per_event": 523,
+      "p99_ns_per_event": 626,
+      "max_ns_per_event": 1282
+    },
+    "final_book_digest": "5b96e10f27adc46b83546c91c9bd02a86a9c87633f73f25f578730eb446cb80f"
+  },
+  "heavy_50level_on_1000deep": {
+    "phase_name": "heavy_50level_on_1000deep",
+    "description": "50-level BTreeMap batch mutation (25 bids + 25 asks + top-10 CRC32) on 1,000-level deep book",
+    "runs": 5,
+    "warmup_runs": 1,
+    "events_per_run": 1000,
+    "total_measured_events": 5000,
+    "total_elapsed_ms": 9.2549,
+    "throughput_events_per_sec": 540254.3517488034,
+    "latency": {
+      "unit": "ns_per_event",
+      "sample_count": 315,
+      "sample_batch_size": 16,
+      "min_ns_per_event": 1662,
+      "p50_ns_per_event": 1775,
+      "p95_ns_per_event": 2281,
+      "p99_ns_per_event": 2718,
+      "max_ns_per_event": 4812
+    },
+    "final_book_digest": "0ffeb30b"
+  },
+  "zero_alloc_tape_append": {
+    "phase_name": "zero_alloc_tape_append",
+    "description": "Scratch-reusing LZ4 v2 append_fast + CRC32 + sparse .idx + flush per run",
+    "runs": 7,
+    "warmup_runs": 1,
+    "events_per_run": 10000,
+    "total_measured_events": 70000,
+    "total_elapsed_ms": 75.7857,
+    "throughput_events_per_sec": 923657.1015376252,
+    "latency": {
+      "unit": "ns_per_event",
+      "sample_count": 7,
+      "sample_batch_size": 10000,
+      "min_ns_per_event": 826,
+      "p50_ns_per_event": 975,
+      "p95_ns_per_event": 1171,
+      "p99_ns_per_event": 1171,
+      "max_ns_per_event": 1893
     },
     "final_book_digest": "5b96e10f27adc46b83546c91c9bd02a86a9c87633f73f25f578730eb446cb80f"
   },
@@ -62,17 +104,17 @@
     "warmup_runs": 2,
     "events_per_run": 10000,
     "total_measured_events": 70000,
-    "total_elapsed_ms": 115.3167,
-    "throughput_events_per_sec": 607023.9609700937,
+    "total_elapsed_ms": 116.0327,
+    "throughput_events_per_sec": 603278.2138138645,
     "latency": {
       "unit": "ns_per_event",
       "sample_count": 7,
       "sample_batch_size": 10000,
-      "min_ns_per_event": 1571,
-      "p50_ns_per_event": 1672,
-      "p95_ns_per_event": 1686,
-      "p99_ns_per_event": 1686,
-      "max_ns_per_event": 1721
+      "min_ns_per_event": 1632,
+      "p50_ns_per_event": 1644,
+      "p95_ns_per_event": 1684,
+      "p99_ns_per_event": 1684,
+      "max_ns_per_event": 1709
     },
     "final_book_digest": "5b96e10f27adc46b83546c91c9bd02a86a9c87633f73f25f578730eb446cb80f"
   }

@@ -1,28 +1,25 @@
 # Market-Data Recorder & Deterministic Order-Book Replay (`market-data-recorder`)
 
-A deterministic **Binance Spot + Kraken Spot** raw market-data recorder, streaming versioned binary raw tape (`MDRTAPE1` v2 + LZ4 + rolling segments), zero-allocation fixed-point order-book reducer, live WebSocket/REST collector, crash/checkpoint recovery engine, and `as-of` cross-venue audit CLI written in **Rust**.
+A deterministic **Binance Spot + Kraken Spot** raw market-data recorder, rolling-segment versioned binary raw tape (`MDRTAPE1` v2 + LZ4 + sparse `.idx`), zero-allocation stack-token order-book reducer, self-healing multi-pair WebSocket/REST collector, crash/checkpoint recovery engine, and `as-of` cross-venue audit CLI written in **Rust**.
 
-Designed as **Project B** in a matched trading infrastructure stack alongside [`execution-workstation`](https://github.com/shrivats2/execution-workstation) (**Project A · TypeScript/React/DuckDB**). See [`docs/COMPANION_CONTRACT.md`](docs/COMPANION_CONTRACT.md) for direct dataset export and SHA-256 verification across both systems.
+Designed as **Project B** alongside [`execution-workstation`](https://github.com/shrivats2/execution-workstation) (**Project A · TypeScript/React/DuckDB**). See [`docs/COMPANION_CONTRACT.md`](docs/COMPANION_CONTRACT.md) for direct JSONL + SHA-256 dataset interoperability.
 
 ---
 
-## Key Engineering Guarantees
+## Architecture & Verified Guarantees
 
 | Component | Module | Guarantee |
 |---|---|---|
-| **Zero-Alloc Fixed-Point & Tokens** | [`src/types.rs`](src/types.rs) | Register-parsed `FixedPoint(i64)` (`10^8` scale, zero floats) + `Copy` 32B `CompactToken` stack strings with zero-alloc streaming `hash_kraken_token` for Kraken CRC32 checks. |
-| **Streaming Raw Tape & Segments** | [`src/tape.rs`](src/tape.rs) | `MDRTAPE1` (v1 & v2 LZ4-compressed) binary frames with `TapeStream` `O(1)`-memory iterator, `O(tail)` tail-seek restart recovery, torn EOF truncation, and `SegmentedTapeWriter` rolling files. |
-| **Borrowed Adapters & Trades** | [`src/adapter.rs`](src/adapter.rs) | Zero-copy `RawValue` string extraction decoding snapshots, diffs, Kraken v2 book messages, and Binance/Kraken public market trades. |
-| **Isolated Per-Venue Queues** | [`src/capture.rs`](src/capture.rs) | Separate bounded `tokio::sync::mpsc::channel` queues per exchange multiplexed via `tokio::select!` so burst drops on one venue isolate `IngestionOverflow` without invalidating healthy peer books. |
-| **Live Public Exchange Collector** | [`src/live.rs`](src/live.rs) | Concurrent `tokio-tungstenite` (`native-tls`) + `reqwest` collector stitching Binance Spot WS diffs + REST snapshots and Kraken Spot WS v2 depth & trade streams with reconnect backoff. |
-| **Independent Reducers & Oracle** | [`src/reducer.rs`](src/reducer.rs), [`src/oracle.rs`](src/oracle.rs) | Binance buffered bridge (`[99, 101]` -> snapshot `100`), duplicate skip, `[103, 103]` gap isolation, and forward recovery; Kraken post-message CRC32 (`3310070434`); parity verified vs `SlowReferenceOracle`. |
-| **Cross-Venue `As-Of` Audit** | [`src/query.rs`](src/query.rs) | Per-venue independent validity and staleness gating (`SpreadStatus::Unusable` when stale/damaged) plus explicit passive-queue non-claim. |
+| **Zero-Alloc Tokens & Time** | [`src/types.rs`](src/types.rs) | Register-parsed `FixedPoint(i64)` (`10^8` scale), `Copy` 32B `CompactToken` stack strings, zero-alloc `hash_kraken_token`, `CrossedBook` error type, and `parse_rfc3339_ns`. |
+| **Zero-Alloc Rolling Tape** | [`src/tape.rs`](src/tape.rs) | Scratch-reusing `append_fast` (`MDRTAPE1` v1 & v2 LZ4), sparse `.idx` sidecars, `TapeSink` + `SegmentedTapeWriter` (`segment_XXXXXX.tape`), `UnifiedTapeStream` `O(1)` memory iterator, and `O(tail)` crash restart. |
+| **Borrowed Adapters & Batches** | [`src/adapter.rs`](src/adapter.rs) | Borrowed `RawValue` decoding iterating every item in batched Kraken `data[]` envelopes, extracting RFC3339 trade timestamps and Binance ms clocks. |
+| **Depth & Crossed-Book Guards** | [`src/reducer.rs`](src/reducer.rs), [`src/oracle.rs`](src/oracle.rs) | Binance buffered bridging (`[99, 101]` -> `100`), gap detection/recovery, Kraken top-10 CRC32 (`3310070434`), single-venue `best_bid < best_ask` enforcement, `MAX_BOOK_LEVELS_PER_SIDE = 4096`, and `SlowReferenceOracle` parity. |
+| **Group-Commit & Isolated Queues** | [`src/capture.rs`](src/capture.rs) | Separate per-venue bounded Tokio `mpsc` channels (`tokio::select!`) isolating overflow per venue + periodic `500 ms`/`256`-frame group-commit manifest/disk flushes. |
+| **Self-Healing Multi-Pair Live Collector** | [`src/live.rs`](src/live.rs) | Concurrent `tokio-tungstenite` (`native-tls`) + `reqwest` multi-pair streams (`--pairs BTC-USDT,ETH-USDT`), WS idle read timeouts, REST snapshot retry loops, inline reducer watchdogs triggering live re-snapshot/resubscribe, and `venue_time_ns` extraction. |
 
 ---
 
 ## Quick Start
-
-### Build, Lint, and Run Full Verification Suite
 
 ```bash
 cargo fmt --all -- --check
@@ -31,62 +28,43 @@ cargo test --locked
 cargo run --locked --release -- demo
 ```
 
-### Observed Demo Output (`cargo run --locked --release -- demo`)
-
-```text
-Market-Data Recorder Demo Suite (Binance + Kraken, MDRTAPE1 v2)
-  Clock policy                    : Sampled via SystemTime::now() UTC nanoseconds at ingress frame receipt prior to per-venue bounded mpsc channel enqueue; total cross-restart observation order uses persisted monotonic capture_ordinal.
-  Sessions across restart         : [1, 2]
-  Fast O(1) tail-seek recovery    : true
-  Torn trailing bytes truncated   : 11 bytes
-  Corrupt interior rejected       : true
-  Checkpoint v2 rejected          : true
-  Full vs checkpoint hash match   : true (79f68e188b57fc33)
-  Binance gap detected & restored : true
-  Stale cross-venue edge blocked  : true
-  Per-venue bounded queue isolation: drained_lost=0 | binance_lost=20 | kraken_lost=0
-  Workstation export              : 3 quotes, 1 trades (sha256=6f668a8d83113266)
-```
-
-### Live Public Exchange Capture & CLI Commands
+### Live Multi-Pair Capture & Rolling Segment CLI
 
 ```bash
-# Record live public Binance Spot + Kraken WebSocket v2 feeds into an LZ4 raw tape
-cargo run --release -- live --duration-secs 10 --tape live_capture.tape
+# Record live public Binance Spot + Kraken WS v2 feeds across multiple pairs into rolling 32 KiB LZ4 segments
+cargo run --release -- live --pairs BTC-USDT,ETH-USDT --max-segment-bytes 32768 --duration-secs 10 --tape ./live_segments
 
-# Streamingly verify tape header, CRCs, compression ratio, and ordinal monotonicity in O(1) memory
-cargo run --release -- verify --tape live_capture.tape
+# Streamingly verify single files or multi-segment directories in O(1) memory
+cargo run --release -- verify --tape ./live_segments
 
-# Replay tape & save/resume verified checkpoint v1
-cargo run --release -- replay --tape live_capture.tape --save-checkpoint ckpt.json
-cargo run --release -- replay --tape live_capture.tape --checkpoint ckpt.json
+# Replay individual instruments & inspect historical point-in-time state
+cargo run --release -- replay --tape ./live_segments --instrument BTC-USDT
+cargo run --release -- as-of --tape ./live_segments --instrument BTC-USDT --ordinal 100 --staleness-ms 500
 
-# Query deterministic as-of state & stale-spread gating
-cargo run --release -- as-of --tape live_capture.tape --ordinal 6 --staleness-ms 500
-cargo run --release -- as-of --tape live_capture.tape --receipt-ns 1731000002520000000 --staleness-ms 500
+# Export validated quotes, trades (with real venue timestamps), & L2 depth for Project A
+cargo run --release -- export-workstation --tape ./live_segments --instrument BTC-USDT --out-dir ./export --dataset-id live-btc-v1
 
-# Export validated quotes, trades & L2 snapshots for Project A (execution-workstation)
-cargo run --release -- export-workstation --tape live_capture.tape --out-dir ./export --dataset-id recorded-mdr-demo-v1
-
-# Run separated release benchmarks
+# Run full separated benchmarks (light 2-level, heavy 50-level on 1000-deep book, zero-alloc append, LZ4 stream replay)
 cargo run --locked --release -- bench --events 10000 --runs 7 --warmup 2 --out benchmarks/results/latest.json
 ```
 
 ---
 
-## Release Benchmark Highlights
+## Observed Release Benchmark Summary
 
-Measured in `--release` on Windows `x86_64` (16 logical cores, `rustc 1.89.0`, `7` measured runs x `10,000` events after `2` warmups, Peak RSS `12.90 MiB` — see [`docs/BENCHMARK.md`](docs/BENCHMARK.md)):
+Windows `x86_64`, 16 logical cores, `rustc 1.89.0`, `--release`, Peak RSS `18.40 MiB` — full breakdown in [`docs/BENCHMARK.md`](docs/BENCHMARK.md):
 
-- **Isolated in-memory mutation** (zero-alloc `Copy` `BookLevel` `BTreeMap` `apply_side_slice` + streaming Kraken CRC32 + `TopOfBook`): **2,065,415 events/sec** | **`p50 = 475 ns`**, `p99 = 657 ns`
-- **Full parse-to-publish** (borrowed `RawValue` JSON -> `FixedPoint` -> `BTreeMap` + Kraken CRC32 -> `TopOfBook`): **737,525 events/sec** | **`p50 = 1,334 ns`**, `p99 = 1,973 ns`
-- **Streaming LZ4 v2 disk replay** (`O(1)` `TapeStream` read + CRC32 + LZ4 decompress + decode + reduce): **607,024 events/sec** | **`p50 = 1,672 ns`**, `p99 = 1,686 ns`
+- **`in_memory_book_mutation`** (2-level light updates): **2,221,193 events/s** (`p50 = 440 ns`, `p99 = 626 ns`)
+- **`full_parse_to_publish`** (JSON decode -> book -> Kraken CRC32 -> BBO): **742,416 events/s** (`p50 = 1,328 ns`, `p99 = 1,814 ns`)
+- **`heavy_50level_on_1000deep`** (50-level batch on **1,000-level deep book**): **540,254 events/s** (`p50 = 1,775 ns`, `p99 = 2,718 ns`)
+- **`zero_alloc_tape_append`** (LZ4 v2 + CRC32 + sparse `.idx` + flush): **923,657 events/s** (`p50 = 975 ns`, `p99 = 1,171 ns`)
+- **`streaming_lz4_tape_replay`** (`O(1)` file read + decode + reduce): **603,278 events/s** (`p50 = 1,644 ns`, `p99 = 1,684 ns`)
 
 ---
 
 ## Documentation Index
 
-- [`docs/DESIGN.md`](docs/DESIGN.md): Zero-allocation stack tokens, `O(1)` streaming tape & tail-seek recovery, rolling segments, live collector, and per-venue queue isolation.
-- [`docs/INCIDENT_REPORT.md`](docs/INCIDENT_REPORT.md): Gap/stale-spread audit walkthrough + verified 4s live Binance Spot & Kraken v2 capture trace.
-- [`docs/BENCHMARK.md`](docs/BENCHMARK.md): Separated microbenchmarks, optimization delta (`4.43x` mutation speedup), and LZ4 replay throughput.
+- [`docs/DESIGN.md`](docs/DESIGN.md): Zero-alloc `append_fast`, rolling segments, group-commit flushing, crossed-book rejection, and self-healing live watchdog design.
+- [`docs/INCIDENT_REPORT.md`](docs/INCIDENT_REPORT.md): Gap/crossed-book/stale-spread audits plus verified `801`-frame multi-pair live rolling capture across `BTC-USDT` & `ETH-USDT`.
+- [`docs/BENCHMARK.md`](docs/BENCHMARK.md): Light 2-level, heavy 50-level 1,000-deep book, write-path, and streaming replay benchmarks with bottleneck analysis.
 - [`docs/COMPANION_CONTRACT.md`](docs/COMPANION_CONTRACT.md): Dataset schema & SHA-256 compatibility with Project A (`execution-workstation`).
