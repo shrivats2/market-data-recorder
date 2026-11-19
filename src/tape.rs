@@ -709,8 +709,9 @@ pub fn read_sparse_index(
         return Ok(Vec::new());
     }
     let bytes = std::fs::read(idx_path)?;
-    let mut entries = Vec::with_capacity(bytes.len() / 24);
-    for chunk in bytes.chunks_exact(24) {
+    let (chunks, _) = bytes.as_chunks::<24>();
+    let mut entries = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
         let capture_ordinal = u64::from_le_bytes(chunk[0..8].try_into().expect("8-byte slice"));
         let receipt_ns = u64::from_le_bytes(chunk[8..16].try_into().expect("8-byte slice"));
         let raw_offset = u64::from_le_bytes(chunk[16..24].try_into().expect("8-byte slice"));
