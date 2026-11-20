@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
@@ -16,7 +17,7 @@ use crate::capture::{
 use crate::error::RecorderError;
 use crate::reducer::DualVenueReducer;
 use crate::tape::{TapeRecord, now_utc_ns};
-use crate::types::{BookValidity, Channel, Venue, parse_rfc3339_ns};
+use crate::types::{BookValidity, Channel, InvalidReason, Venue, parse_rfc3339_ns};
 
 #[derive(Debug, Clone)]
 pub struct LivePair {
@@ -27,6 +28,39 @@ pub struct LivePair {
 }
 
 impl LivePair {
+    pub fn parse_spec(spec: &str) -> Result<Self, RecorderError> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            return Err(RecorderError::InvalidArgument(
+                "empty live pair specification".into(),
+            ));
+        }
+        // Optional explicit mapping syntax: "BTC-USDT=btcusdt:BTC/USDT"
+        if let Some((inst, rhs)) = trimmed.split_once('=') {
+            let (b_sym, k_pair) = rhs.split_once(':').ok_or_else(|| {
+                RecorderError::InvalidArgument(format!(
+                    "expected INST=binance_sym:kraken_pair in '{spec}'"
+                ))
+            })?;
+            return Ok(Self {
+                instrument: inst.trim().to_string(),
+                binance_symbol: b_sym.trim().to_ascii_lowercase(),
+                kraken_pair: k_pair.trim().to_string(),
+                binance_rest_url: None,
+            });
+        }
+        // Preserve exact quote currency ("BTC-USDT" -> "btcusdt" + "BTC/USDT"; never conflate USDT with fiat USD)
+        let inst = trimmed.to_string();
+        let b_sym = inst.replace('-', "").to_ascii_lowercase();
+        let k_pair = inst.replace('-', "/");
+        Ok(Self {
+            instrument: inst,
+            binance_symbol: b_sym,
+            kraken_pair: k_pair,
+            binance_rest_url: None,
+        })
+    }
+
     pub fn resolve_rest_url(&self, base_template: &str) -> String {
         if let Some(ref custom) = self.binance_rest_url {
             return custom.clone();
@@ -51,6 +85,7 @@ pub struct LiveCaptureConfig {
     pub queue_capacity_per_venue: usize,
     pub duration: Duration,
     pub idle_read_timeout: Duration,
+    pub resync_cooldown: Duration,
     pub include_trades: bool,
 }
 
@@ -69,21 +104,12 @@ impl LiveCaptureConfig {
         tape_or_dir: PathBuf,
         manifest_path: PathBuf,
         max_segment_bytes: Option<u64>,
-        instruments: Vec<String>,
+        specs: Vec<String>,
         duration_secs: u64,
     ) -> Self {
-        let pairs = instruments
+        let pairs = specs
             .into_iter()
-            .map(|inst| {
-                let b_sym = inst.replace('-', "").to_ascii_lowercase();
-                let k_pair = inst.replace("-USDT", "/USD").replace('-', "/");
-                LivePair {
-                    instrument: inst,
-                    binance_symbol: b_sym,
-                    kraken_pair: k_pair,
-                    binance_rest_url: None,
-                }
-            })
+            .filter_map(|s| LivePair::parse_spec(&s).ok())
             .collect();
 
         Self {
@@ -97,6 +123,7 @@ impl LiveCaptureConfig {
             queue_capacity_per_venue: 4096,
             duration: Duration::from_secs(duration_secs),
             idle_read_timeout: Duration::from_secs(15),
+            resync_cooldown: Duration::from_millis(500),
             include_trades: true,
         }
     }
@@ -148,15 +175,15 @@ struct VenueFeedStats {
     last_error: Option<String>,
 }
 
-/// Concurrent self-healing multi-pair collector with idle WS read timeouts, REST snapshot
-/// retries, inline book validity watchdogs (auto re-snapshot / resubscribe on gap/CRC failure),
-/// venue timestamp extraction, and periodic group-commit flushes.
+/// Concurrent self-healing multi-pair collector with strict same-quote pair mapping (`BTC-USDT` ->
+/// `btcusdt` + `BTC/USDT`), idle WS read timeouts, REST snapshot retries, inline book watchdogs
+/// recovering even initial sync failures or CRC mismatches, and `venue_time_ns` extraction.
 pub async fn run_live_capture(
     config: LiveCaptureConfig,
 ) -> Result<LiveCaptureReport, RecorderError> {
     if config.pairs.is_empty() {
         return Err(RecorderError::InvalidArgument(
-            "LiveCaptureConfig requires at least one pair".into(),
+            "LiveCaptureConfig requires at least one valid pair".into(),
         ));
     }
 
@@ -199,7 +226,16 @@ pub async fn run_live_capture(
 
     Ok(LiveCaptureReport {
         stats,
-        pairs: config.pairs.iter().map(|p| p.instrument.clone()).collect(),
+        pairs: config
+            .pairs
+            .iter()
+            .map(|p| {
+                format!(
+                    "{}[binance:{},kraken:{}]",
+                    p.instrument, p.binance_symbol, p.kraken_pair
+                )
+            })
+            .collect(),
         binance_messages: b_stats.messages,
         binance_snapshots: b_stats.snapshots,
         binance_resnapshots_triggered: b_stats.resyncs,
@@ -227,14 +263,17 @@ async fn run_binance_worker(
     let mut backoff_ms = 250u64;
     let ws_url = cfg.effective_binance_ws_url();
 
-    // Lookup maps & inline watchdogs keyed by instrument and upper/lower Binance symbol
     let mut sym_to_pair: HashMap<String, usize> = HashMap::new();
     let mut watchdogs: Vec<DualVenueReducer> = Vec::with_capacity(cfg.pairs.len());
     let mut last_resnap: Vec<Instant> = Vec::with_capacity(cfg.pairs.len());
+    let mut snap_in_flight: Vec<bool> = Vec::with_capacity(cfg.pairs.len());
+    let mut connect_time: Instant;
+
     for (idx, p) in cfg.pairs.iter().enumerate() {
         sym_to_pair.insert(p.binance_symbol.to_ascii_lowercase(), idx);
         watchdogs.push(DualVenueReducer::new(&p.instrument));
         last_resnap.push(Instant::now() - Duration::from_secs(10));
+        snap_in_flight.push(false);
     }
     let mut synthetic_ord = 1u64;
 
@@ -245,14 +284,14 @@ async fn run_binance_worker(
         match connect_async(&ws_url).await {
             Ok((mut ws, _)) => {
                 backoff_ms = 250;
+                connect_time = Instant::now();
 
-                // Spawn async REST snapshot fetcher with retries and on-demand resync requests
                 let (snap_req_tx, mut snap_req_rx) = mpsc::channel::<usize>(32);
                 let (snap_done_tx, mut snap_done_rx) =
                     mpsc::channel::<(usize, Result<Vec<u8>, String>)>(32);
 
-                // Enqueue initial snapshot for every configured pair cleanly
-                for idx in 0..cfg.pairs.len() {
+                for (idx, in_flight) in snap_in_flight.iter_mut().enumerate() {
+                    *in_flight = true;
                     let _ = snap_req_tx.try_send(idx);
                 }
 
@@ -261,7 +300,6 @@ async fn run_binance_worker(
                 let http_c = http.clone();
                 let mut fetcher_stop = stop_rx.clone();
                 let fetcher_task = tokio::spawn(async move {
-                    // Slight delay so WS diff stream begins delivering updates prior to REST snapshot
                     tokio::time::sleep(Duration::from_millis(60)).await;
                     while let Some(pair_idx) = tokio::select! {
                         _ = fetcher_stop.changed() => None,
@@ -271,7 +309,7 @@ async fn run_binance_worker(
                         let mut attempt = 0u32;
                         let mut res: Result<Vec<u8>, String> =
                             Err("unattempted snapshot".to_string());
-                        while attempt < 4 {
+                        while attempt < 3 {
                             match http_c.get(&url).send().await {
                                 Ok(resp) if resp.status().is_success() => {
                                     match resp.bytes().await {
@@ -290,7 +328,7 @@ async fn run_binance_worker(
                                 }
                             }
                             attempt += 1;
-                            tokio::time::sleep(Duration::from_millis(150 * u64::from(attempt)))
+                            tokio::time::sleep(Duration::from_millis(120 * u64::from(attempt)))
                                 .await;
                         }
                         if snap_done_tx.send((pair_idx, res)).await.is_err() {
@@ -307,6 +345,7 @@ async fn run_binance_worker(
                             return stats;
                         }
                         Some((pair_idx, res)) = snap_done_rx.recv() => {
+                            snap_in_flight[pair_idx] = false;
                             match res {
                                 Ok(snap_bytes) => {
                                     let inst = &cfg.pairs[pair_idx].instrument;
@@ -350,6 +389,8 @@ async fn run_binance_worker(
                                         &sym_to_pair,
                                         &mut watchdogs,
                                         &mut last_resnap,
+                                        &mut snap_in_flight,
+                                        connect_time,
                                         &snap_req_tx,
                                         &ingress,
                                         &mut synthetic_ord,
@@ -363,6 +404,8 @@ async fn run_binance_worker(
                                         &sym_to_pair,
                                         &mut watchdogs,
                                         &mut last_resnap,
+                                        &mut snap_in_flight,
+                                        connect_time,
                                         &snap_req_tx,
                                         &ingress,
                                         &mut synthetic_ord,
@@ -412,13 +455,29 @@ fn process_binance_frame(
     sym_to_pair: &HashMap<String, usize>,
     watchdogs: &mut [DualVenueReducer],
     last_resnap: &mut [Instant],
+    snap_in_flight: &mut [bool],
+    connect_time: Instant,
     snap_req_tx: &mpsc::Sender<usize>,
     ingress: &crate::capture::CaptureIngress,
     synthetic_ord: &mut u64,
     stats: &mut VenueFeedStats,
 ) {
+    // Single-pass deserialize for either combined stream wrapper (`{"stream":...,"data":{...}}`)
+    // or raw direct stream (`{"e":"depthUpdate",...}`) without double-parsing outer+inner JSON.
     #[derive(Deserialize)]
-    struct Peek<'a> {
+    struct Inner<'a> {
+        #[serde(rename = "e")]
+        event_type: Option<&'a str>,
+        #[serde(rename = "s")]
+        symbol: Option<&'a str>,
+        #[serde(rename = "E")]
+        event_ms: Option<u64>,
+        #[serde(rename = "T")]
+        trade_ms: Option<u64>,
+    }
+
+    #[derive(Deserialize)]
+    struct CombinedOrDirect<'a> {
         #[serde(rename = "e")]
         event_type: Option<&'a str>,
         #[serde(rename = "s")]
@@ -428,37 +487,41 @@ fn process_binance_frame(
         #[serde(rename = "T")]
         trade_ms: Option<u64>,
         #[serde(borrow)]
-        data: Option<&'a serde_json::value::RawValue>,
+        data: Option<&'a RawValue>,
     }
 
-    let Ok(outer) = serde_json::from_slice::<Peek<'_>>(bytes) else {
+    let Ok(outer) = serde_json::from_slice::<CombinedOrDirect<'_>>(bytes) else {
         return;
     };
-    let (payload_bytes, parsed_inner) = if let Some(inner_raw) = outer.data {
-        let b = inner_raw.get().as_bytes();
-        let Ok(p) = serde_json::from_slice::<Peek<'_>>(b) else {
-            return;
-        };
-        (b, p)
-    } else {
-        (bytes, outer)
-    };
 
-    let channel = match parsed_inner.event_type {
+    let (payload_bytes, event_type, symbol, event_ms, trade_ms) =
+        if let Some(inner_raw) = outer.data {
+            let b = inner_raw.get().as_bytes();
+            let Ok(p) = serde_json::from_slice::<Inner<'_>>(b) else {
+                return;
+            };
+            (b, p.event_type, p.symbol, p.event_ms, p.trade_ms)
+        } else {
+            (
+                bytes,
+                outer.event_type,
+                outer.symbol,
+                outer.event_ms,
+                outer.trade_ms,
+            )
+        };
+
+    let channel = match event_type {
         Some("depthUpdate") => Channel::BinanceDiff,
         Some("trade") => Channel::BinanceTrade,
         _ => return,
     };
 
-    let pair_idx = parsed_inner
-        .symbol
+    let pair_idx = symbol
         .and_then(|s| sym_to_pair.get(&s.to_ascii_lowercase()).copied())
         .unwrap_or(0);
     let inst = &cfg.pairs[pair_idx].instrument;
-    let venue_time_ns = parsed_inner
-        .trade_ms
-        .or(parsed_inner.event_ms)
-        .map(|ms| ms.saturating_mul(1_000_000));
+    let venue_time_ns = trade_ms.or(event_ms).map(|ms| ms.saturating_mul(1_000_000));
 
     let receipt_ns = now_utc_ns();
     let frame = InboundFrame::with_receipt_ns(
@@ -476,7 +539,6 @@ fn process_binance_frame(
         && let Ok(events) =
             decode_record_events(Venue::Binance, Channel::BinanceDiff, payload_bytes)
     {
-        let was_valid = matches!(watchdogs[pair_idx].binance.validity, BookValidity::Valid);
         let rec = mk_inline_rec(
             *synthetic_ord,
             receipt_ns,
@@ -489,13 +551,23 @@ fn process_binance_frame(
         for e in events {
             watchdogs[pair_idx].apply_event(&rec, e);
         }
-        let now_invalid = matches!(
-            watchdogs[pair_idx].binance.validity,
-            BookValidity::Invalid { .. }
-        );
-        if was_valid && now_invalid && last_resnap[pair_idx].elapsed() >= Duration::from_millis(400)
+
+        // Recover BOTH transitions into SequenceGap/CrossedBook AND cases where initial
+        // sync failed / missed bridge (`was_valid == false` -> still invalid past grace window).
+        let needs_heal = match &watchdogs[pair_idx].binance.validity {
+            BookValidity::Valid => false,
+            BookValidity::Invalid {
+                reason: InvalidReason::Uninitialized,
+                ..
+            } => connect_time.elapsed() >= cfg.resync_cooldown,
+            BookValidity::Invalid { .. } => true,
+        };
+        if needs_heal
+            && !snap_in_flight[pair_idx]
+            && last_resnap[pair_idx].elapsed() >= cfg.resync_cooldown
         {
             last_resnap[pair_idx] = Instant::now();
+            snap_in_flight[pair_idx] = true;
             if snap_req_tx.try_send(pair_idx).is_ok() {
                 stats.resyncs += 1;
             }
@@ -590,7 +662,7 @@ async fn run_kraken_worker(
                                     }
                                 }
                                 Ok(Some(Ok(Message::Binary(bin)))) => {
-                                    let _ = process_kraken_frame(
+                                    if let Some(resub_idx) = process_kraken_frame(
                                         &bin,
                                         &cfg,
                                         &pair_to_idx,
@@ -599,7 +671,20 @@ async fn run_kraken_worker(
                                         &ingress,
                                         &mut synthetic_ord,
                                         &mut stats,
-                                    );
+                                    ) {
+                                        let sym = &cfg.pairs[resub_idx].kraken_pair;
+                                        let unsub = serde_json::json!({
+                                            "method": "unsubscribe",
+                                            "params": { "channel": "book", "symbol": [sym] }
+                                        });
+                                        let resub = serde_json::json!({
+                                            "method": "subscribe",
+                                            "params": { "channel": "book", "symbol": [sym], "depth": 25 }
+                                        });
+                                        let _ = ws.send(Message::Text(unsub.to_string().into())).await;
+                                        let _ = ws.send(Message::Text(resub.to_string().into())).await;
+                                        stats.resyncs += 1;
+                                    }
                                 }
                                 Ok(Some(Ok(Message::Ping(p)))) => {
                                     let _ = ws.send(Message::Pong(p)).await;
@@ -701,7 +786,6 @@ fn process_kraken_frame(
     if channel == Channel::KrakenBook
         && let Ok(events) = decode_record_events(Venue::Kraken, Channel::KrakenBook, bytes)
     {
-        let was_valid = matches!(watchdogs[pair_idx].kraken.validity, BookValidity::Valid);
         let rec = mk_inline_rec(
             *synthetic_ord,
             receipt_ns,
@@ -714,12 +798,13 @@ fn process_kraken_frame(
         for e in events {
             watchdogs[pair_idx].apply_event(&rec, e);
         }
-        let now_invalid = matches!(
+
+        // Recover even if initial snapshot failed CRC32 or CrossedBook
+        let needs_resub = matches!(
             watchdogs[pair_idx].kraken.validity,
-            BookValidity::Invalid { .. }
+            BookValidity::Invalid { ref reason, .. } if !matches!(reason, InvalidReason::Uninitialized)
         );
-        if was_valid && now_invalid && last_resub[pair_idx].elapsed() >= Duration::from_millis(400)
-        {
+        if needs_resub && last_resub[pair_idx].elapsed() >= cfg.resync_cooldown {
             last_resub[pair_idx] = Instant::now();
             return Some(pair_idx);
         }

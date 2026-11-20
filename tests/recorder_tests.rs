@@ -18,11 +18,11 @@ use market_data_recorder::capture::{
 use market_data_recorder::checkpoint::ReplayCheckpoint;
 use market_data_recorder::error::RecorderError;
 use market_data_recorder::export::export_for_workstation;
-use market_data_recorder::live::{LiveCaptureConfig, run_live_capture};
+use market_data_recorder::live::{LiveCaptureConfig, LivePair, run_live_capture};
 use market_data_recorder::oracle::{SlowReferenceOracle, levels_match};
 use market_data_recorder::query::{
     AsOfTarget, PASSIVE_QUEUE_NON_CLAIM, SpreadStatus, evaluate_as_of,
-    kraken_official_worked_example_json, replay_tape,
+    kraken_official_worked_example_json, replay_tape, scan_raw_from_index,
 };
 use market_data_recorder::reducer::{DualVenueReducer, OrderBook};
 use market_data_recorder::tape::{
@@ -1214,4 +1214,165 @@ async fn live_watchdog_auto_resnapshot_on_gap_idle_timeout_and_multi_pair() {
     let eth_summary =
         export_for_workstation(&tape, &eth_export, "eth-multi-v1", "ETH-USDT", 5000).unwrap();
     assert!(eth_summary.trade_count >= 1);
+}
+
+#[test]
+fn segmented_session_id_stability_multi_segment_checkpoint_and_sparse_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let seg_dir = dir.path().join("rolled_ckpt");
+    let ckpt_path = dir.path().join("seg_ckpt.json");
+
+    let k_snap = kraken_official_worked_example_json();
+    let mut sink = TapeSink::open(&seg_dir, seg_dir.join("m.json"), Some(1024)).unwrap();
+    for i in 0..16u64 {
+        sink.append_fast(
+            Venue::Kraken,
+            Channel::KrakenBook,
+            "BTC-USDT",
+            1_731_000_000_000_000_000 + i * 1_000_000,
+            None,
+            &k_snap,
+        )
+        .unwrap();
+    }
+    sink.flush().unwrap();
+    drop(sink);
+
+    // Every record across ALL segments in one run must share session_id == 1
+    let window_all = scan_raw_from_index(&seg_dir, AsOfTarget::Ordinal(1), 100).unwrap();
+    assert_eq!(window_all.records_returned, 16);
+    assert!(window_all.records.iter().all(|r| r.session_id == 1));
+
+    // Binary search via .idx jumps directly into a later segment
+    let window_tail = scan_raw_from_index(&seg_dir, AsOfTarget::Ordinal(12), 4).unwrap();
+    assert_eq!(window_tail.records_returned, 4);
+    assert_eq!(window_tail.first_matching_ordinal, Some(12));
+    assert!(window_tail.index_hit_segment.is_some());
+
+    // Save checkpoint past segment 1 (must record exact segment_name)
+    let (_pre_out, _, _) =
+        replay_tape(&seg_dir, "BTC-USDT", None, Some(&ckpt_path), None, 2000).unwrap();
+    let saved_ckpt = ReplayCheckpoint::load_checked(&ckpt_path).unwrap();
+    assert!(saved_ckpt.segment_name.is_some());
+    assert_ne!(
+        saved_ckpt.segment_name.as_deref(),
+        Some("segment_000001.tape")
+    );
+
+    // Append session 2 records across another segment boundary
+    let mut sink2 = TapeSink::open(&seg_dir, seg_dir.join("m.json"), Some(1024)).unwrap();
+    for i in 16..20u64 {
+        sink2
+            .append_fast(
+                Venue::Kraken,
+                Channel::KrakenBook,
+                "BTC-USDT",
+                1_731_000_000_000_000_000 + i * 1_000_000,
+                None,
+                &k_snap,
+            )
+            .unwrap();
+    }
+    sink2.flush().unwrap();
+    drop(sink2);
+
+    // Multi-segment checkpoint resume must replay ONLY the 4 post-checkpoint records & match hash!
+    let (full_out, _, _) = replay_tape(&seg_dir, "BTC-USDT", None, None, None, 2000).unwrap();
+    let (resumed_out, _, _) =
+        replay_tape(&seg_dir, "BTC-USDT", Some(&ckpt_path), None, None, 2000).unwrap();
+    assert_eq!(full_out.records_replayed, 20);
+    assert_eq!(resumed_out.records_replayed, 4);
+    assert_eq!(full_out.canonical_hash, resumed_out.canonical_hash);
+}
+
+#[tokio::test]
+async fn live_watchdog_heals_initial_snapshot_failure_and_preserves_quote_currency() {
+    // Verify BTC-USDT never conflates Kraken BTC/USD unless overridden explicitly
+    let pair = LivePair::parse_spec("BTC-USDT").unwrap();
+    assert_eq!(pair.binance_symbol, "btcusdt");
+    assert_eq!(pair.kraken_pair, "BTC/USDT");
+    let custom = LivePair::parse_spec("BTC-USDT=btcusdt:BTC/USD").unwrap();
+    assert_eq!(custom.kraken_pair, "BTC/USD");
+
+    let dir = tempfile::tempdir().unwrap();
+    let tape = dir.path().join("init_heal.tape");
+    let manifest = dir.path().join("init_heal.manifest.json");
+
+    // Mock HTTP REST for Binance
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = http_listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let body =
+                r#"{"lastUpdateId":100,"bids":[["45282.0","1.0"]],"asks":[["45286.0","1.0"]]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let b_ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let b_ws_addr = b_ws_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = b_ws_listener.accept().await
+            && let Ok(mut ws) = accept_async(stream).await
+        {
+            let bridge = r#"{"e":"depthUpdate","s":"BTCUSDT","E":1731000000010,"U":99,"u":101,"b":[["45283.5","1.2"]],"a":[["45285.2","0.8"]]}"#;
+            let _ = ws.send(Message::Text(bridge.into())).await;
+            tokio::time::sleep(Duration::from_millis(600)).await;
+        }
+    });
+
+    // Mock Kraken WS: VERY FIRST snapshot has bogus CRC32 -> must STILL trigger resubscribe & heal!
+    let k_ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let k_ws_addr = k_ws_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = k_ws_listener.accept().await
+            && let Ok(mut ws) = accept_async(stream).await
+        {
+            // Drain initial subscribe
+            let _ = tokio::time::timeout(Duration::from_millis(100), ws.next()).await;
+            let _ = tokio::time::timeout(Duration::from_millis(100), ws.next()).await;
+            // Send corrupted initial snapshot (`checksum: 111`) -> was_valid was false!
+            let bad_snap = r#"{"channel":"book","type":"snapshot","data":[{"symbol":"BTC/USDT","bids":[{"price":"45283.5","qty":"1.0"}],"asks":[{"price":"45285.2","qty":"1.0"}],"checksum":111}]}"#;
+            let _ = ws.send(Message::Text(bad_snap.into())).await;
+
+            // Expect unsubscribe + subscribe recovery sent by watchdog even when initial snapshot failed!
+            while let Ok(Some(Ok(Message::Text(txt)))) =
+                tokio::time::timeout(Duration::from_millis(500), ws.next()).await
+            {
+                if txt.contains("\"method\":\"subscribe\"") && txt.contains("\"channel\":\"book\"")
+                {
+                    let good_snap =
+                        String::from_utf8(kraken_official_worked_example_json()).unwrap();
+                    let _ = ws.send(Message::Text(good_snap.into())).await;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+    });
+
+    let mut cfg = LiveCaptureConfig::public_btc(tape.clone(), manifest, 1);
+    cfg.duration = Duration::from_millis(550);
+    cfg.resync_cooldown = Duration::from_millis(50);
+    cfg.binance_ws_url = Some(format!("ws://{b_ws_addr}"));
+    cfg.pairs[0].binance_rest_url = Some(format!("http://{http_addr}/api/v3/depth"));
+    cfg.kraken_ws_url = format!("ws://{k_ws_addr}");
+
+    let report = run_live_capture(cfg).await.unwrap();
+    assert!(report.kraken_resubscribes_triggered >= 1);
+
+    let (outcome, _, _) = replay_tape(&tape, "BTC-USDT", None, None, None, 5000).unwrap();
+    assert_eq!(outcome.kraken.validity, BookValidity::Valid);
+    assert!(outcome.incidents.iter().any(|inc| {
+        inc.venue == Venue::Kraken
+            && matches!(inc.reason, InvalidReason::ChecksumMismatch { .. })
+            && inc.restored_ordinal.is_some()
+    }));
 }
