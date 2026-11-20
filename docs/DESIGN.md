@@ -21,19 +21,20 @@ Core design boundaries:
 | Sparse Sidecar Index | `.idx` (`24B` / entry) | `(capture_ordinal: u64 LE, receipt_ns: u64 LE, raw_offset: u64 LE)` written every `INDEX_STRIDE = 1024` records |
 
 - **Zero-allocation hot-path write (`TapeWriter::append_fast`)**: Reuses internal `body_scratch` and `lz4_scratch` buffers (`lz4_flex::block::compress_into`) and returns `Copy` `AppendedMeta` without cloning payloads or allocating per-frame `Vec`s.
-- **Rolling segments + unified `O(1)` streaming (`TapeSink` + `UnifiedTapeStream`)**: When `--max-segment-bytes` is configured, `TapeSink::Segmented` rolls `segment_000001.tape`, `segment_000002.tape`, ... cleanly under `segments_manifest.json`. `UnifiedTapeStream` chains across directories or reads single files in constant `O(1)` memory.
+- **Rolling segments, single-run `session_id`, & multi-segment checkpoints (`TapeSink` + `UnifiedTapeStream`)**: When `--max-segment-bytes` is configured, `TapeSink::Segmented` rolls `segment_000001.tape`, `segment_000002.tape`, ... under `segments_manifest.json` while passing `session_override` so `session_id` remains constant for the entire run rather than bumping on file rolls. `ReplayCheckpoint` records `segment_name: Option<String>` alongside `raw_offset`, allowing `UnifiedTapeStream::open_at` to resume deterministically mid-directory without scanning prior segments.
+- **Runtime `.idx` binary-search seek (`locate_sparse_index_entry` & `scan_raw_from_index`)**: `locate_sparse_index_entry` runs `partition_point` binary search across `.idx` entries (by `capture_ordinal` or `receipt_ns`) so CLI `scan-raw` and indexed queries jump directly to the preceding checkpoint offset without linear full-tape scans.
 - **Periodic group-commit flushing (`src/capture.rs`)**: Bounded ingestion flushes OS write buffers, `.idx` sidecars, and `manifest.json` (`durable_offset`) every `256` frames or `500 ms` (whichever fires first), ensuring unclean mid-run crashes preserve bounded tail windows and valid `O(tail)` restart seekability (`is_full_file_hash` tracks whether `sha256_prefix` reflects genesis-to-EOF vs tail-only scan).
 
 ## 3. Isolated Per-Venue Queues & Self-Healing Multi-Pair Collector (`src/capture.rs`, `src/live.rs`)
 
 - **Separate per-venue bounded channels**: `CaptureIngress::try_submit` routes Binance and Kraken frames into independent bounded `tokio::sync::mpsc::channel` queues multiplexed via `tokio::select!`. Overflow on Binance emits `Channel::IngestionLoss` tagged `Venue::Binance` and invalidates ONLY Binance while healthy Kraken updates continue uninterrupted.
 - **Self-healing live collector (`src/live.rs`)**:
-  - Supports multi-pair subscriptions (`--pairs BTC-USDT,ETH-USDT,...`) over Binance combined streams (`wss://stream.binance.com:9443/stream?streams=...`) and Kraken WS v2 array subscriptions.
+  - Preserves exact quote currency across venues (`LivePair::parse_spec` maps `BTC-USDT` -> Binance `btcusdt` + Kraken `BTC/USDT` without silent `USDT` -> `USD` conflation, while supporting explicit `INST=binance:kraken` overrides) and decodes Binance combined/direct frames in a single pass via `CombinedOrDirect` + `RawValue`.
   - Enforces WebSocket idle read timeouts (`idle_read_timeout`) and exponential-backoff reconnects.
-  - Runs REST `/api/v3/depth` retry loops on transient HTTP errors plus inline `DualVenueReducer` watchdogs: any live Binance `SequenceGap`/`CrossedBook` triggers an automatic REST re-snapshot, and any live Kraken `ChecksumMismatch`/`CrossedBook` triggers immediate WS `unsubscribe` + `subscribe` recovery.
+  - Runs REST `/api/v3/depth` retry loops on transient HTTP errors plus edge- and state-driven `DualVenueReducer` watchdogs with a `500 ms` `resync_cooldown` (`snap_in_flight` guarded): both initial uninitialized errors and repeated `SequenceGap`/`CrossedBook`/`ChecksumMismatch` failures trigger automatic Binance REST re-snapshots or Kraken WS `unsubscribe` + `subscribe` recovery cleanly.
   - Populates ingress `venue_time_ns` from Binance (`E`/`T`) and Kraken (`timestamp` RFC3339 / `timestamp_ms`) payloads cleanly.
 
 ## 4. Oracle Cross-Checks & Mutation Verification (`src/oracle.rs`)
 
 - Independent `SlowReferenceOracle` mirrors exact Binance bridging/gap rules, Kraken CRC32 verification, and `CrossedBook` checks using sorted `Vec` scans across 60 seeded deterministic updates (`levels_match` and `canonical_books_digest` parity).
-- Intentional mutation verification + mock WS/HTTP watchdog + 16 unit/integration tests guard against regressions cleanly in CI.
+- Intentional mutation verification + mock WS/HTTP watchdog + 18 unit/integration tests guard against regressions cleanly in CI.

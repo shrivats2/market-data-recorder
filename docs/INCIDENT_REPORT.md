@@ -20,24 +20,23 @@ cargo run --locked --release -- demo --out-dir target/demo-artifacts --json
 
 ---
 
-## 2. Verified Live Multi-Pair Rolling-Segment Capture (`BTC-USDT` & `ETH-USDT`)
+## 2. Verified Same-Quote Live Multi-Pair Rolling-Segment Capture (`BTC-USDT` & `ETH-USDT`)
 
-Executed against live public Binance Spot combined streams (`btcusdt`/`ethusdt` `@depth@100ms` + `@trade` + REST `/api/v3/depth?limit=1000`) and Kraken WebSocket v2 (`BTC/USD`, `ETH/USD`):
+Executed against live public Binance Spot combined streams (`btcusdt`/`ethusdt` `@depth@100ms` + `@trade` + REST `/api/v3/depth?limit=1000`) and Kraken WebSocket v2 exact-quote pairs (`BTC/USDT`, `ETH/USDT`):
 
 ```bash
-cargo run --locked --release -- live --pairs BTC-USDT,ETH-USDT --max-segment-bytes 32768 --duration-secs 4 --tape live_multi_seg --json
+cargo run --locked --release -- live --pairs BTC-USDT,ETH-USDT --max-segment-bytes 32768 --duration-secs 4 --tape target/demo-artifacts/live_usdt_fix --json
+cargo run --locked --release -- replay --tape target/demo-artifacts/live_usdt_fix --instrument BTC-USDT
+cargo run --locked --release -- scan-raw --tape target/demo-artifacts/live_usdt_fix --ordinal 50 --limit 3
 ```
 
 | Metric | Observed Value |
 |---|---|
-| Pairs Captured Concurrently | `BTC-USDT`, `ETH-USDT` |
-| Frames Captured / Persisted | `801` / `801` (`dropped = 0`, `reconnects = 0`, `idle_timeouts = 0`, `last_error = null`) |
-| Rolling Segments Written (`32 KiB` cap) | `segment_000001.tape` .. `segment_000008.tape` + `.idx` sidecars (`periodic_flushes = 6`) |
-| Compression Ratio (v2 LZ4) | `1.54x` (`334` compressed frames out of `801`) |
-| `verify --tape live_multi_seg` | `version=2 records=801 full_hash=true sha256=e6f50052c6ae7a72...` |
-| `replay --instrument BTC-USDT` | `records=237` \| Binance `Valid` & Kraken `Valid` \| **`Incidents: 0`** |
-| `replay --instrument ETH-USDT` | `records=564` \| Binance `Valid` & Kraken `Valid` \| **`Incidents: 0`** |
-| `export-workstation` (`BTC-USDT`) | `229` quotes, `2` public trades (`eventTimeMs` populated), `229` L2 snapshots (`sha256=fd687ff14f2c308f...`) |
+| Pair Symbols Preserved | `BTC-USDT[binance:btcusdt,kraken:BTC/USDT]`, `ETH-USDT[binance:ethusdt,kraken:ETH/USDT]` |
+| Session & Durability | `session_id = 1`, `submitted_frames = 197`, `persisted_frames = 197`, `dropped_frames = 0`, `periodic_flushes = 6`, `final_durable_offset = 15886`, `last_error = null` |
+| Venue Messages & Watchdog Self-Heal | `binance_messages = 63`, `binance_snapshots = 3`, **`binance_resnapshots_triggered = 1`**, `kraken_messages = 131` |
+| `replay --instrument BTC-USDT` | `records = 48`, `last_ordinal = 196`, Binance `usable=true (Valid)` & Kraken `usable=true (Valid)`, `Incidents recorded: 0`, `hash = 66fd02c0b9e15a9138afe115512ae129a03b2ee0880ff64a4e5a99cc0a1f49dd` |
+| `scan-raw --ordinal 50 --limit 3` | Indexed seek to `segment_000001.tape`, `seek_offset = 32`, `seek_ordinal = 1`, returned `3` frames (`ord = 50..=52`) |
 
 ---
 
