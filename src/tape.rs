@@ -155,6 +155,22 @@ impl TapeWriter {
         requested_version: u16,
         compress_payloads: bool,
     ) -> Result<Self, RecorderError> {
+        Self::open_or_create_internal(
+            tape_path,
+            manifest_path,
+            requested_version,
+            compress_payloads,
+            None,
+        )
+    }
+
+    pub(crate) fn open_or_create_internal(
+        tape_path: impl AsRef<Path>,
+        manifest_path: impl AsRef<Path>,
+        requested_version: u16,
+        compress_payloads: bool,
+        session_override: Option<u64>,
+    ) -> Result<Self, RecorderError> {
         if requested_version != TAPE_FORMAT_VERSION_V1 && requested_version != TAPE_FORMAT_VERSION {
             return Err(RecorderError::UnsupportedTapeVersion {
                 expected: TAPE_FORMAT_VERSION,
@@ -244,7 +260,8 @@ impl TapeWriter {
             manifest.durable_offset = TAPE_HEADER_LEN;
         }
 
-        let current_session_id = manifest.next_session_id.max(max_seen_session + 1);
+        let current_session_id =
+            session_override.unwrap_or_else(|| manifest.next_session_id.max(max_seen_session + 1));
         let next_ordinal = manifest.next_capture_ordinal.max(max_seen_ordinal + 1);
         manifest.format_version = active_version;
         manifest.next_session_id = current_session_id + 1;
@@ -534,19 +551,21 @@ impl SegmentedTapeWriter {
         raw_bytes: &[u8],
     ) -> Result<AppendedMeta, RecorderError> {
         if self.writer.durable_offset() > self.max_segment_bytes {
+            let active_session = self.writer.session_id();
             self.writer.flush()?;
             self.segment_index += 1;
             let seg_path = self
                 .dir
                 .join(format!("segment_{:06}.tape", self.segment_index));
-            // New empty file resets manifest durable_offset back to header for the new segment
+            // New empty file resets manifest durable_offset back to header while preserving active process session_id
             self.writer.manifest.durable_offset = TAPE_HEADER_LEN;
             self.writer.persist_manifest()?;
-            self.writer = TapeWriter::open_or_create_with_options(
+            self.writer = TapeWriter::open_or_create_internal(
                 seg_path,
                 &self.manifest_path,
                 TAPE_FORMAT_VERSION,
                 self.compress_payloads,
+                Some(active_session),
             )?;
         }
         self.writer.append_fast(
@@ -722,6 +741,61 @@ pub fn read_sparse_index(
         });
     }
     Ok(entries)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SparseIndexHit {
+    pub segment_name: Option<String>,
+    pub entry: SparseIndexEntry,
+}
+
+/// Binary-searches `.idx` sidecars across a single `.tape` file or rolling segment directory to
+/// locate the nearest entry at or before a target capture_ordinal or receipt_ns in O(log K) time.
+pub fn locate_sparse_index_entry(
+    tape_or_dir: impl AsRef<Path>,
+    target_ordinal: Option<u64>,
+    target_receipt_ns: Option<u64>,
+) -> Result<Option<SparseIndexHit>, RecorderError> {
+    let p = tape_or_dir.as_ref();
+    let files: Vec<(Option<String>, PathBuf)> = if p.is_dir() {
+        let raw = std::fs::read_to_string(p.join("segments_manifest.json"))?;
+        let manifest: SessionManifest = serde_json::from_str(&raw)?;
+        manifest
+            .segments
+            .into_iter()
+            .map(|name| {
+                let fp = p.join(&name);
+                (Some(name), fp)
+            })
+            .collect()
+    } else {
+        vec![(None, p.to_path_buf())]
+    };
+
+    let mut all_hits: Vec<SparseIndexHit> = Vec::new();
+    for (seg_name, seg_path) in files {
+        for entry in read_sparse_index(&seg_path)? {
+            all_hits.push(SparseIndexHit {
+                segment_name: seg_name.clone(),
+                entry,
+            });
+        }
+    }
+    if all_hits.is_empty() {
+        return Ok(None);
+    }
+
+    let idx = if let Some(ord) = target_ordinal {
+        let pos = all_hits.partition_point(|h| h.entry.capture_ordinal <= ord);
+        pos.saturating_sub(1)
+    } else if let Some(ts) = target_receipt_ns {
+        let pos = all_hits.partition_point(|h| h.entry.receipt_ns <= ts);
+        pos.saturating_sub(1)
+    } else {
+        all_hits.len() - 1
+    };
+
+    Ok(Some(all_hits[idx].clone()))
 }
 
 /// Constant-memory (`O(1)`) streaming tape reader yielding one validated `TapeRecord` at a time.
@@ -1024,9 +1098,9 @@ impl Iterator for TapeStream {
 /// rolling segment directory containing `segments_manifest.json`.
 pub struct MultiTapeStream {
     paths: Vec<PathBuf>,
+    current_path_idx: usize,
     next_path_idx: usize,
     current: Option<TapeStream>,
-    start_offset: u64,
     prev_ordinal: Option<u64>,
     records_read: u64,
     compressed_records: u64,
@@ -1040,11 +1114,20 @@ pub struct MultiTapeStream {
     format_version: u16,
     created_utc_ns: u64,
     digest_chain: Sha256,
+    first_digest: Option<String>,
     is_full_file_hash: bool,
 }
 
 impl MultiTapeStream {
     pub fn open(path: impl AsRef<Path>, start_offset: u64) -> Result<Self, RecorderError> {
+        Self::open_at(path, None, start_offset)
+    }
+
+    pub fn open_at(
+        path: impl AsRef<Path>,
+        segment_name: Option<&str>,
+        start_offset: u64,
+    ) -> Result<Self, RecorderError> {
         let p = path.as_ref();
         let paths = if p.is_dir() {
             let manifest_path = p.join("segments_manifest.json");
@@ -1065,16 +1148,28 @@ impl MultiTapeStream {
             ));
         }
 
-        let first = TapeStream::open(&paths[0], start_offset)?;
+        let start_idx = match segment_name {
+            Some(target) => paths
+                .iter()
+                .position(|item| item.file_name().and_then(|s| s.to_str()) == Some(target))
+                .ok_or_else(|| {
+                    RecorderError::InvalidArgument(format!(
+                        "checkpoint segment '{target}' not found in tape directory"
+                    ))
+                })?,
+            None => 0,
+        };
+
+        let first = TapeStream::open(&paths[start_idx], start_offset)?;
         let format_version = first.format_version();
         let created_utc_ns = first.created_utc_ns;
-        let is_full = first.is_full_file_hash;
+        let is_full = start_idx == 0 && first.is_full_file_hash;
 
         Ok(Self {
             paths,
-            next_path_idx: 1,
+            current_path_idx: start_idx,
+            next_path_idx: start_idx + 1,
             current: Some(first),
-            start_offset,
             prev_ordinal: None,
             records_read: 0,
             compressed_records: 0,
@@ -1088,8 +1183,17 @@ impl MultiTapeStream {
             format_version,
             created_utc_ns,
             digest_chain: Sha256::new(),
+            first_digest: None,
             is_full_file_hash: is_full,
         })
+    }
+
+    pub fn active_segment_name(&self) -> Option<String> {
+        self.paths
+            .get(self.current_path_idx)
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .map(ToString::to_string)
     }
 
     pub fn finish_stats(mut self) -> TapeStreamStats {
@@ -1098,10 +1202,8 @@ impl MultiTapeStream {
             self.accumulate_segment_stats(s);
         }
         let sha256_prefix = if self.paths.len() == 1 {
-            // Preserve exact single-file sha256 hash when reading a single tape
-            let first_only_stream = TapeStream::open(&self.paths[0], self.start_offset);
-            let _ = first_only_stream;
-            self.last_segment_digest()
+            self.first_digest
+                .unwrap_or_else(|| format!("{:x}", self.digest_chain.finalize()))
         } else {
             format!("{:x}", self.digest_chain.finalize())
         };
@@ -1123,6 +1225,9 @@ impl MultiTapeStream {
     }
 
     fn accumulate_segment_stats(&mut self, s: TapeStreamStats) {
+        if self.first_digest.is_none() {
+            self.first_digest = Some(s.sha256_prefix.clone());
+        }
         self.records_read += s.records_read;
         self.compressed_records += s.compressed_records;
         self.raw_payload_bytes += s.raw_payload_bytes;
@@ -1138,13 +1243,6 @@ impl MultiTapeStream {
             self.prev_ordinal = s.last_capture_ordinal;
         }
         self.digest_chain.update(s.sha256_prefix.as_bytes());
-    }
-
-    fn last_segment_digest(&self) -> String {
-        // Compute digest consistently for single-segment readers without needing double read:
-        // note single-segment uses TapeStream directly in replay/verify; for multi-segment
-        // digest_chain hashes all segment digests in order.
-        format!("{:x}", self.digest_chain.clone().finalize())
     }
 }
 
@@ -1171,7 +1269,9 @@ impl Iterator for MultiTapeStream {
                     if self.next_path_idx >= self.paths.len() {
                         return None;
                     }
-                    let path = &self.paths[self.next_path_idx];
+                    let idx = self.next_path_idx;
+                    let path = &self.paths[idx];
+                    self.current_path_idx = idx;
                     self.next_path_idx += 1;
                     match TapeStream::open_with_prev(path, 0, self.prev_ordinal) {
                         Ok(next_stream) => self.current = Some(next_stream),
@@ -1192,9 +1292,18 @@ pub enum UnifiedTapeStream {
 
 impl UnifiedTapeStream {
     pub fn open(path: impl AsRef<Path>, start_offset: u64) -> Result<Self, RecorderError> {
+        Self::open_at(path, None, start_offset)
+    }
+
+    pub fn open_at(
+        path: impl AsRef<Path>,
+        segment_name: Option<&str>,
+        start_offset: u64,
+    ) -> Result<Self, RecorderError> {
         if path.as_ref().is_dir() {
-            Ok(Self::Multi(Box::new(MultiTapeStream::open(
+            Ok(Self::Multi(Box::new(MultiTapeStream::open_at(
                 path,
+                segment_name,
                 start_offset,
             )?)))
         } else {
@@ -1202,6 +1311,13 @@ impl UnifiedTapeStream {
                 path,
                 start_offset,
             )?)))
+        }
+    }
+
+    pub fn active_segment_name(&self) -> Option<String> {
+        match self {
+            Self::Single(_) => None,
+            Self::Multi(m) => m.active_segment_name(),
         }
     }
 

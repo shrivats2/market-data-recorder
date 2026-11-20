@@ -252,11 +252,20 @@ impl DualVenueReducer {
     }
 
     pub fn to_checkpoint(&self, raw_offset: u64) -> ReplayCheckpoint {
+        self.to_checkpoint_with_segment(None, raw_offset)
+    }
+
+    pub fn to_checkpoint_with_segment(
+        &self,
+        segment_name: Option<String>,
+        raw_offset: u64,
+    ) -> ReplayCheckpoint {
         let (b_bids, b_asks) = self.binance.book.to_vec_pair();
         let (k_bids, k_asks) = self.kraken.book.to_vec_pair();
         ReplayCheckpoint {
             checkpoint_version: CHECKPOINT_VERSION,
             instrument: self.instrument.clone(),
+            segment_name,
             raw_offset,
             last_capture_ordinal: self.last_capture_ordinal,
             last_receipt_ns: self.last_receipt_ns,

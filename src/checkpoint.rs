@@ -25,6 +25,8 @@ pub struct VenueBookCheckpoint {
 pub struct ReplayCheckpoint {
     pub checkpoint_version: u32,
     pub instrument: String,
+    #[serde(default)]
+    pub segment_name: Option<String>,
     pub raw_offset: u64,
     pub last_capture_ordinal: u64,
     pub last_receipt_ns: u64,

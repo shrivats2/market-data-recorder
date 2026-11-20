@@ -6,7 +6,7 @@ use crate::adapter::decode_record_events;
 use crate::checkpoint::ReplayCheckpoint;
 use crate::error::RecorderError;
 use crate::reducer::{BinanceBookState, DualVenueReducer, KrakenBookState};
-use crate::tape::UnifiedTapeStream;
+use crate::tape::{TapeRecord, UnifiedTapeStream, locate_sparse_index_entry};
 use crate::types::{BookValidity, FIXED_SCALE, Incident, InvalidReason, TopOfBook, Venue};
 
 pub const DEFAULT_STALENESS_THRESHOLD_MS: u64 = 1_000;
@@ -273,7 +273,7 @@ pub fn replay_tape(
     stop_at: Option<AsOfTarget>,
     staleness_threshold_ms: u64,
 ) -> Result<(ReplayOutcome, AsOfReport, DualVenueReducer), RecorderError> {
-    let (mut reducer, start_offset, ckpt_label) = match checkpoint_path {
+    let (mut reducer, start_segment, start_offset, ckpt_label) = match checkpoint_path {
         Some(path) => {
             let ckpt = ReplayCheckpoint::load_checked(path)?;
             if let Some(target) = stop_at {
@@ -293,19 +293,23 @@ pub fn replay_tape(
                     _ => {}
                 }
             }
+            let seg = ckpt.segment_name.clone();
             let offset = ckpt.raw_offset;
             (
                 DualVenueReducer::from_checkpoint(ckpt),
+                seg,
                 offset,
                 Some(path.display().to_string()),
             )
         }
-        None => (DualVenueReducer::new(instrument), 0, None),
+        None => (DualVenueReducer::new(instrument), None, 0, None),
     };
 
-    let mut stream = UnifiedTapeStream::open(&tape_path, start_offset)?;
+    let mut stream =
+        UnifiedTapeStream::open_at(&tape_path, start_segment.as_deref(), start_offset)?;
     let mut records_replayed = 0usize;
-    for item in &mut stream {
+    let mut last_segment_name = stream.active_segment_name().or(start_segment);
+    while let Some(item) = stream.next() {
         let rec = item?;
         if let Some(target) = stop_at {
             match target {
@@ -316,6 +320,9 @@ pub fn replay_tape(
         }
         if rec.instrument != instrument {
             continue;
+        }
+        if let Some(seg) = stream.active_segment_name() {
+            last_segment_name = Some(seg);
         }
         let events = decode_record_events(rec.venue, rec.channel, &rec.raw_bytes)?;
         for event in events {
@@ -336,7 +343,7 @@ pub fn replay_tape(
         } else {
             reducer.last_raw_offset
         };
-        let ckpt = reducer.to_checkpoint(offset);
+        let ckpt = reducer.to_checkpoint_with_segment(last_segment_name, offset);
         ckpt.save_atomic(save_path)?;
     }
 
@@ -362,6 +369,93 @@ pub fn replay_tape(
     };
 
     Ok((outcome, as_of, reducer))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexedRawWindow {
+    pub index_hit_segment: Option<String>,
+    pub index_seek_offset: u64,
+    pub index_seek_ordinal: u64,
+    pub records_returned: usize,
+    pub first_matching_ordinal: Option<u64>,
+    pub last_matching_ordinal: Option<u64>,
+    pub records: Vec<RawFramePreview>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawFramePreview {
+    pub capture_ordinal: u64,
+    pub session_id: u64,
+    pub receipt_ns: u64,
+    pub venue_time_ns: Option<u64>,
+    pub venue: Venue,
+    pub channel: crate::types::Channel,
+    pub instrument: String,
+    pub raw_offset: u64,
+    pub payload_utf8: String,
+}
+
+/// Binary-searches `.idx` sidecars via `locate_sparse_index_entry` in O(log K) and streams
+/// matching raw frames starting from the indexed offset without reading earlier tape segments.
+pub fn scan_raw_from_index(
+    tape_or_dir: impl AsRef<Path>,
+    target: AsOfTarget,
+    limit: usize,
+) -> Result<IndexedRawWindow, RecorderError> {
+    let (target_ord, target_ns) = match target {
+        AsOfTarget::Ordinal(o) => (Some(o), None),
+        AsOfTarget::ReceiptNs(ts) => (None, Some(ts)),
+    };
+
+    let hit = locate_sparse_index_entry(&tape_or_dir, target_ord, target_ns)?;
+    let (seg, offset, idx_ord) = match hit {
+        Some(h) => (h.segment_name, h.entry.raw_offset, h.entry.capture_ordinal),
+        None => (None, 0, 1),
+    };
+
+    let mut stream = UnifiedTapeStream::open_at(&tape_or_dir, seg.as_deref(), offset)?;
+    let mut records = Vec::with_capacity(limit.min(256));
+    let mut first_ord = None;
+    let mut last_ord = None;
+
+    for item in &mut stream {
+        let rec: TapeRecord = item?;
+        let matches = match target {
+            AsOfTarget::Ordinal(o) => rec.capture_ordinal >= o,
+            AsOfTarget::ReceiptNs(ts) => rec.receipt_ns >= ts,
+        };
+        if !matches {
+            continue;
+        }
+        if first_ord.is_none() {
+            first_ord = Some(rec.capture_ordinal);
+        }
+        last_ord = Some(rec.capture_ordinal);
+        records.push(RawFramePreview {
+            capture_ordinal: rec.capture_ordinal,
+            session_id: rec.session_id,
+            receipt_ns: rec.receipt_ns,
+            venue_time_ns: rec.venue_time_ns,
+            venue: rec.venue,
+            channel: rec.channel,
+            instrument: rec.instrument,
+            raw_offset: rec.raw_offset,
+            payload_utf8: String::from_utf8_lossy(&rec.raw_bytes).into_owned(),
+        });
+        if records.len() >= limit {
+            break;
+        }
+    }
+
+    Ok(IndexedRawWindow {
+        index_hit_segment: seg,
+        index_seek_offset: offset,
+        index_seek_ordinal: idx_ord,
+        records_returned: records.len(),
+        first_matching_ordinal: first_ord,
+        last_matching_ordinal: last_ord,
+        records,
+    })
 }
 
 pub fn build_incident_report(

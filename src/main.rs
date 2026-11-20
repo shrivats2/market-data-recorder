@@ -16,6 +16,7 @@ use market_data_recorder::live::{LiveCaptureConfig, run_live_capture};
 use market_data_recorder::query::{
     AsOfTarget, DEFAULT_STALENESS_THRESHOLD_MS, build_incident_report,
     kraken_official_worked_example_json, render_incident_markdown, replay_tape,
+    scan_raw_from_index,
 };
 use market_data_recorder::tape::{TapeSink, TapeWriter, UnifiedTapeStream, now_utc_ns};
 use market_data_recorder::types::{CLOCK_SAMPLING_POLICY, Channel, Venue};
@@ -39,6 +40,8 @@ enum Commands {
     Replay(ReplayArgs),
     /// Query dual-venue top-of-book and cross-venue spread usability as of an ordinal or receipt_ns.
     AsOf(AsOfArgs),
+    /// Binary-search `.idx` sidecars in O(log K) and inspect raw captured frames starting at an ordinal or timestamp.
+    ScanRaw(ScanRawArgs),
     /// Produce a structured incident & stale-spread audit report for a recorded tape.
     Incident(IncidentArgs),
     /// Export valid reduced quotes, L2 snapshots, and public trades in Project A JSONL format.
@@ -89,6 +92,20 @@ struct AsOfArgs {
     checkpoint: Option<PathBuf>,
     #[arg(long, default_value_t = DEFAULT_STALENESS_THRESHOLD_MS)]
     staleness_ms: u64,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct ScanRawArgs {
+    #[arg(long)]
+    tape: PathBuf,
+    #[arg(long, group = "target", required = true)]
+    ordinal: Option<u64>,
+    #[arg(long, group = "target", required = true)]
+    receipt_ns: Option<u64>,
+    #[arg(long, default_value_t = 10)]
+    limit: usize,
     #[arg(long)]
     json: bool,
 }
@@ -345,6 +362,40 @@ async fn run(cli: Cli) -> Result<(), RecorderError> {
                 println!("  Usable cross edge  : {:?}", as_of.usable_cross_venue_edge);
                 println!("  Spread status      : {:?}", as_of.spread_status);
                 println!("  Boundary note      : {}", as_of.passive_queue_note);
+            }
+        }
+        Commands::ScanRaw(args) => {
+            let target = match (args.ordinal, args.receipt_ns) {
+                (Some(ord), None) => AsOfTarget::Ordinal(ord),
+                (None, Some(ts)) => AsOfTarget::ReceiptNs(ts),
+                _ => {
+                    return Err(RecorderError::InvalidArgument(
+                        "provide exactly one of --ordinal or --receipt-ns".into(),
+                    ));
+                }
+            };
+            let window = scan_raw_from_index(&args.tape, target, args.limit)?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&window)?);
+            } else {
+                println!(
+                    "Indexed scan (segment={:?}, seek_offset={}, seek_ordinal={}, returned={})",
+                    window.index_hit_segment,
+                    window.index_seek_offset,
+                    window.index_seek_ordinal,
+                    window.records_returned
+                );
+                for rec in &window.records {
+                    println!(
+                        "  ord={} session={} receipt_ns={} venue={} inst={} payload_bytes={}",
+                        rec.capture_ordinal,
+                        rec.session_id,
+                        rec.receipt_ns,
+                        rec.venue,
+                        rec.instrument,
+                        rec.payload_utf8.len()
+                    );
+                }
             }
         }
         Commands::Incident(args) => {
