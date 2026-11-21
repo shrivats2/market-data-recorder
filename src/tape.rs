@@ -1,5 +1,6 @@
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -11,12 +12,15 @@ use crate::types::{Channel, Venue};
 
 pub const TAPE_MAGIC: &[u8; 8] = b"MDRTAPE1";
 pub const TAPE_FORMAT_VERSION_V1: u16 = 1;
-pub const TAPE_FORMAT_VERSION: u16 = 2;
+pub const TAPE_FORMAT_VERSION_V2: u16 = 2;
+pub const TAPE_FORMAT_VERSION: u16 = 3;
 pub const TAPE_HEADER_LEN: u64 = 32;
 pub const FIXED_BODY_PREFIX_LEN_V1: usize = 8 + 8 + 8 + 1 + 8 + 1 + 1 + 16 + 4; // 55 bytes
 pub const FIXED_BODY_PREFIX_LEN_V2: usize = FIXED_BODY_PREFIX_LEN_V1 + 1; // + 1B compression flag
+pub const MIN_BODY_PREFIX_LEN_V3: usize = 8 + 8 + 8 + 1 + 8 + 1 + 1 + 1 + 1 + 4; // 41 bytes (+ variable instrument)
+pub const MAX_INSTRUMENT_LEN: usize = 64;
 pub const MAX_RECORD_RAW_BYTES: usize = 16 * 1024 * 1024;
-pub const INDEX_STRIDE: u64 = 1024;
+pub const INDEX_STRIDE: u64 = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppendedMeta {
@@ -47,6 +51,38 @@ pub struct TapeRecord {
     pub raw_bytes: Vec<u8>,
 }
 
+/// Zero-allocation borrowed view of a streamed/decompressed tape record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BorrowedTapeRecord<'a> {
+    pub raw_offset: u64,
+    pub next_offset: u64,
+    pub session_id: u64,
+    pub capture_ordinal: u64,
+    pub receipt_ns: u64,
+    pub venue_time_ns: Option<u64>,
+    pub venue: Venue,
+    pub channel: Channel,
+    pub instrument: &'a str,
+    pub raw_bytes: &'a [u8],
+}
+
+impl<'a> BorrowedTapeRecord<'a> {
+    pub fn to_owned_record(&self) -> TapeRecord {
+        TapeRecord {
+            raw_offset: self.raw_offset,
+            next_offset: self.next_offset,
+            session_id: self.session_id,
+            capture_ordinal: self.capture_ordinal,
+            receipt_ns: self.receipt_ns,
+            venue_time_ns: self.venue_time_ns,
+            venue: self.venue,
+            channel: self.channel,
+            instrument: self.instrument.to_string(),
+            raw_bytes: self.raw_bytes.to_vec(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TapeStreamStats {
     pub format_version: u16,
@@ -60,6 +96,8 @@ pub struct TapeStreamStats {
     pub stored_payload_bytes: u64,
     pub last_session_id: Option<u64>,
     pub last_capture_ordinal: Option<u64>,
+    #[serde(default)]
+    pub last_segment_name: Option<String>,
     pub is_full_file_hash: bool,
     pub sha256_prefix: String,
 }
@@ -83,6 +121,10 @@ pub struct SessionManifest {
     pub durable_offset: u64,
     pub total_records: u64,
     #[serde(default)]
+    pub active_segment: Option<String>,
+    #[serde(default)]
+    pub high_water_receipt_ns: u64,
+    #[serde(default)]
     pub segments: Vec<String>,
 }
 
@@ -94,6 +136,8 @@ impl Default for SessionManifest {
             next_capture_ordinal: 1,
             durable_offset: TAPE_HEADER_LEN,
             total_records: 0,
+            active_segment: None,
+            high_water_receipt_ns: 0,
             segments: Vec::new(),
         }
     }
@@ -106,11 +150,21 @@ pub fn now_utc_ns() -> u64 {
     u64::try_from(dur.as_nanos()).unwrap_or(u64::MAX)
 }
 
-fn encode_instrument(sym: &str) -> Result<[u8; 16], RecorderError> {
+fn validate_v3_instrument(sym: &str) -> Result<&[u8], RecorderError> {
     let bytes = sym.as_bytes();
-    if bytes.is_empty() || bytes.len() > 16 {
+    if bytes.is_empty() || bytes.len() > MAX_INSTRUMENT_LEN || !bytes.is_ascii() {
         return Err(RecorderError::InvalidArgument(format!(
-            "instrument symbol '{sym}' must be 1..=16 ASCII bytes"
+            "instrument symbol '{sym}' must be 1..={MAX_INSTRUMENT_LEN} ASCII bytes"
+        )));
+    }
+    Ok(bytes)
+}
+
+fn encode_legacy_instrument(sym: &str) -> Result<[u8; 16], RecorderError> {
+    let bytes = sym.as_bytes();
+    if bytes.is_empty() || bytes.len() > 16 || !bytes.is_ascii() {
+        return Err(RecorderError::InvalidArgument(format!(
+            "v1/v2 instrument symbol '{sym}' must be 1..=16 ASCII bytes"
         )));
     }
     let mut buf = [0u8; 16];
@@ -118,9 +172,17 @@ fn encode_instrument(sym: &str) -> Result<[u8; 16], RecorderError> {
     Ok(buf)
 }
 
-fn decode_instrument(buf: &[u8; 16]) -> String {
+fn decode_legacy_instrument(buf: &[u8; 16]) -> &str {
     let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    String::from_utf8_lossy(&buf[..end]).into_owned()
+    std::str::from_utf8(&buf[..end]).unwrap_or("")
+}
+
+pub(crate) struct RollCarry {
+    session_id: u64,
+    next_ordinal: u64,
+    total_records: u64,
+    high_water_receipt_ns: u64,
+    segments: Vec<String>,
 }
 
 pub struct TapeWriter {
@@ -134,6 +196,7 @@ pub struct TapeWriter {
     current_session_id: u64,
     next_ordinal: u64,
     current_offset: u64,
+    high_water_receipt_ns: u64,
     recovered_torn_bytes: u64,
     fast_tail_recovery: bool,
     body_scratch: Vec<u8>,
@@ -169,9 +232,12 @@ impl TapeWriter {
         manifest_path: impl AsRef<Path>,
         requested_version: u16,
         compress_payloads: bool,
-        session_override: Option<u64>,
+        roll: Option<RollCarry>,
     ) -> Result<Self, RecorderError> {
-        if requested_version != TAPE_FORMAT_VERSION_V1 && requested_version != TAPE_FORMAT_VERSION {
+        if requested_version != TAPE_FORMAT_VERSION_V1
+            && requested_version != TAPE_FORMAT_VERSION_V2
+            && requested_version != TAPE_FORMAT_VERSION
+        {
             return Err(RecorderError::UnsupportedTapeVersion {
                 expected: TAPE_FORMAT_VERSION,
                 found: requested_version,
@@ -188,8 +254,25 @@ impl TapeWriter {
             std::fs::create_dir_all(parent)?;
         }
 
+        let file_name = tape_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(ToString::to_string);
+
         let has_manifest = manifest_path.exists();
-        let mut manifest = if has_manifest {
+        let rolled_session_id = roll.as_ref().map(|c| c.session_id);
+        let mut manifest = if let Some(carry) = roll {
+            SessionManifest {
+                format_version: requested_version,
+                next_session_id: carry.session_id + 1,
+                next_capture_ordinal: carry.next_ordinal,
+                durable_offset: TAPE_HEADER_LEN,
+                total_records: carry.total_records,
+                active_segment: file_name.clone(),
+                high_water_receipt_ns: carry.high_water_receipt_ns,
+                segments: carry.segments,
+            }
+        } else if has_manifest {
             let raw = std::fs::read_to_string(&manifest_path)?;
             serde_json::from_str::<SessionManifest>(&raw)?
         } else {
@@ -203,12 +286,16 @@ impl TapeWriter {
         let mut max_seen_ordinal = manifest.next_capture_ordinal.saturating_sub(1);
         let mut max_seen_session = manifest.next_session_id.saturating_sub(1);
         let mut count_existing = manifest.total_records;
+        let mut high_water_receipt_ns = manifest.high_water_receipt_ns;
         let mut fast_tail_recovery = false;
         let active_version: u16;
 
-        if tape_path.exists() {
+        if tape_path.exists() && rolled_session_id.is_none() {
             let file_len = std::fs::metadata(&tape_path)?.len();
+            let same_segment = manifest.active_segment.is_none()
+                || manifest.active_segment.as_deref() == file_name.as_deref();
             let can_tail_seek = has_manifest
+                && same_segment
                 && manifest.durable_offset >= TAPE_HEADER_LEN
                 && manifest.durable_offset <= file_len;
 
@@ -223,16 +310,17 @@ impl TapeWriter {
                 max_seen_ordinal = 0;
                 max_seen_session = 0;
                 count_existing = 0;
+                high_water_receipt_ns = 0;
                 (TAPE_HEADER_LEN, None)
             };
 
             let mut stream = TapeStream::open_with_prev(&tape_path, start_offset, prev_ord)?;
             active_version = stream.format_version();
 
-            for item in &mut stream {
-                let rec = item?;
+            while let Some(rec) = stream.read_next_borrowed()? {
                 max_seen_ordinal = max_seen_ordinal.max(rec.capture_ordinal);
                 max_seen_session = max_seen_session.max(rec.session_id);
+                high_water_receipt_ns = high_water_receipt_ns.max(rec.receipt_ns);
                 count_existing += 1;
             }
 
@@ -247,8 +335,9 @@ impl TapeWriter {
         } else {
             active_version = requested_version;
             let mut f = OpenOptions::new()
-                .create_new(true)
+                .create(true)
                 .write(true)
+                .truncate(true)
                 .open(&tape_path)?;
             let mut header = [0u8; TAPE_HEADER_LEN as usize];
             header[0..8].copy_from_slice(TAPE_MAGIC);
@@ -261,17 +350,19 @@ impl TapeWriter {
         }
 
         let current_session_id =
-            session_override.unwrap_or_else(|| manifest.next_session_id.max(max_seen_session + 1));
+            rolled_session_id.unwrap_or_else(|| manifest.next_session_id.max(max_seen_session + 1));
         let next_ordinal = manifest.next_capture_ordinal.max(max_seen_ordinal + 1);
         manifest.format_version = active_version;
         manifest.next_session_id = current_session_id + 1;
         manifest.next_capture_ordinal = next_ordinal;
         manifest.total_records = count_existing;
+        manifest.high_water_receipt_ns = high_water_receipt_ns;
+        manifest.active_segment = file_name.clone();
 
-        if let Some(name) = tape_path.file_name().and_then(|s| s.to_str())
-            && !manifest.segments.iter().any(|s| s == name)
+        if let Some(name) = file_name
+            && !manifest.segments.iter().any(|s| s == &name)
         {
-            manifest.segments.push(name.to_string());
+            manifest.segments.push(name);
         }
 
         let idx_path = tape_path.with_extension("idx");
@@ -293,6 +384,7 @@ impl TapeWriter {
             current_session_id,
             next_ordinal,
             current_offset,
+            high_water_receipt_ns,
             recovered_torn_bytes,
             fast_tail_recovery,
             body_scratch: Vec::with_capacity(8192),
@@ -348,13 +440,22 @@ impl TapeWriter {
                 MAX_RECORD_RAW_BYTES
             )));
         }
-        let inst = encode_instrument(instrument)?;
+        let inst_v3 = if self.format_version >= TAPE_FORMAT_VERSION {
+            Some(validate_v3_instrument(instrument)?)
+        } else {
+            None
+        };
+        let inst_legacy = if self.format_version < TAPE_FORMAT_VERSION {
+            Some(encode_legacy_instrument(instrument)?)
+        } else {
+            None
+        };
         let ordinal = self.next_ordinal;
         let raw_offset = self.current_offset;
 
         let mut use_compressed = false;
         let mut stored_len = raw_bytes.len();
-        if self.format_version == TAPE_FORMAT_VERSION
+        if self.format_version >= TAPE_FORMAT_VERSION_V2
             && self.compress_payloads
             && raw_bytes.len() >= 64
         {
@@ -380,10 +481,10 @@ impl TapeWriter {
             raw_bytes
         };
 
-        let prefix_len = if self.format_version == TAPE_FORMAT_VERSION_V1 {
-            FIXED_BODY_PREFIX_LEN_V1
-        } else {
-            FIXED_BODY_PREFIX_LEN_V2
+        let prefix_len = match self.format_version {
+            TAPE_FORMAT_VERSION_V1 => FIXED_BODY_PREFIX_LEN_V1,
+            TAPE_FORMAT_VERSION_V2 => FIXED_BODY_PREFIX_LEN_V2,
+            _ => MIN_BODY_PREFIX_LEN_V3 + inst_v3.map_or(0, |b| b.len()),
         };
         let body_len = prefix_len + stored_payload.len();
         self.body_scratch.clear();
@@ -408,8 +509,13 @@ impl TapeWriter {
         }
         self.body_scratch.push(venue as u8);
         self.body_scratch.push(channel as u8);
-        self.body_scratch.extend_from_slice(&inst);
-        if self.format_version == TAPE_FORMAT_VERSION {
+        if let Some(bytes) = inst_v3 {
+            self.body_scratch.push(bytes.len() as u8);
+            self.body_scratch.extend_from_slice(bytes);
+        } else if let Some(buf) = inst_legacy {
+            self.body_scratch.extend_from_slice(&buf);
+        }
+        if self.format_version >= TAPE_FORMAT_VERSION_V2 {
             self.body_scratch.push(u8::from(use_compressed));
         }
         self.body_scratch
@@ -422,18 +528,23 @@ impl TapeWriter {
         self.file.write_all(&self.body_scratch)?;
         self.file.write_all(&crc.to_le_bytes())?;
 
-        if self.records_in_writer.is_multiple_of(INDEX_STRIDE) {
+        // Index first record of writer plus aligned global ordinal stride, storing monotonic high-water receipt_ns
+        // of strictly prior records so O(log S + log K) receipt_ns seeks never skip out-of-order cross-venue frames.
+        if self.records_in_writer == 0 || ordinal.saturating_sub(1).is_multiple_of(INDEX_STRIDE) {
             self.idx_file.write_all(&ordinal.to_le_bytes())?;
-            self.idx_file.write_all(&receipt_ns.to_le_bytes())?;
+            self.idx_file
+                .write_all(&self.high_water_receipt_ns.to_le_bytes())?;
             self.idx_file.write_all(&raw_offset.to_le_bytes())?;
         }
         self.records_in_writer += 1;
+        self.high_water_receipt_ns = self.high_water_receipt_ns.max(receipt_ns);
 
         let frame_bytes = 4 + self.body_scratch.len() as u64 + 4;
         self.current_offset += frame_bytes;
         self.next_ordinal += 1;
         self.manifest.next_capture_ordinal = self.next_ordinal;
         self.manifest.durable_offset = self.current_offset;
+        self.manifest.high_water_receipt_ns = self.high_water_receipt_ns;
         self.manifest.total_records += 1;
 
         Ok(AppendedMeta {
@@ -517,18 +628,31 @@ impl SegmentedTapeWriter {
         let dir = dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&dir)?;
         let manifest_path = dir.join("segments_manifest.json");
-        let existing_segments = if manifest_path.exists() {
+        let existing = if manifest_path.exists() {
             let raw = std::fs::read_to_string(&manifest_path)?;
-            serde_json::from_str::<SessionManifest>(&raw)?.segments
+            Some(serde_json::from_str::<SessionManifest>(&raw)?)
         } else {
-            Vec::new()
+            None
         };
-        let segment_index = existing_segments.len().max(1);
-        let seg_name = format!("segment_{segment_index:06}.tape");
+        let (segment_index, seg_name, requested_ver) = if let Some(ref m) = existing {
+            let active = m
+                .active_segment
+                .clone()
+                .or_else(|| m.segments.last().cloned());
+            let idx = m.segments.len().max(1);
+            let name = active.unwrap_or_else(|| format!("segment_{idx:06}.tape"));
+            (idx, name, m.format_version)
+        } else {
+            (
+                1usize,
+                "segment_000001.tape".to_string(),
+                TAPE_FORMAT_VERSION,
+            )
+        };
         let writer = TapeWriter::open_or_create_with_options(
             dir.join(seg_name),
             &manifest_path,
-            TAPE_FORMAT_VERSION,
+            requested_ver,
             compress_payloads,
         )?;
         Ok(Self {
@@ -551,21 +675,26 @@ impl SegmentedTapeWriter {
         raw_bytes: &[u8],
     ) -> Result<AppendedMeta, RecorderError> {
         if self.writer.durable_offset() > self.max_segment_bytes {
-            let active_session = self.writer.session_id();
             self.writer.flush()?;
+            let carry = RollCarry {
+                session_id: self.writer.session_id(),
+                next_ordinal: self.writer.next_capture_ordinal(),
+                total_records: self.writer.manifest.total_records,
+                high_water_receipt_ns: self.writer.high_water_receipt_ns,
+                segments: self.writer.manifest.segments.clone(),
+            };
+            let ver = self.writer.format_version();
             self.segment_index += 1;
             let seg_path = self
                 .dir
                 .join(format!("segment_{:06}.tape", self.segment_index));
-            // New empty file resets manifest durable_offset back to header while preserving active process session_id
-            self.writer.manifest.durable_offset = TAPE_HEADER_LEN;
-            self.writer.persist_manifest()?;
+            // Create + header-sync new segment BEFORE atomically switching active_segment in manifest
             self.writer = TapeWriter::open_or_create_internal(
                 seg_path,
                 &self.manifest_path,
-                TAPE_FORMAT_VERSION,
+                ver,
                 self.compress_payloads,
-                Some(active_session),
+                Some(carry),
             )?;
         }
         self.writer.append_fast(
@@ -718,6 +847,13 @@ impl TapeSink {
             Self::Segmented(s) => s.writer.used_fast_tail_recovery(),
         }
     }
+
+    pub fn manifest_total_records(&self) -> u64 {
+        match self {
+            Self::Single(w) => w.manifest.total_records,
+            Self::Segmented(s) => s.writer.manifest.total_records,
+        }
+    }
 }
 
 pub fn read_sparse_index(
@@ -731,16 +867,66 @@ pub fn read_sparse_index(
     let (chunks, _) = bytes.as_chunks::<24>();
     let mut entries = Vec::with_capacity(chunks.len());
     for chunk in chunks {
-        let capture_ordinal = u64::from_le_bytes(chunk[0..8].try_into().expect("8-byte slice"));
-        let receipt_ns = u64::from_le_bytes(chunk[8..16].try_into().expect("8-byte slice"));
-        let raw_offset = u64::from_le_bytes(chunk[16..24].try_into().expect("8-byte slice"));
-        entries.push(SparseIndexEntry {
-            capture_ordinal,
-            receipt_ns,
-            raw_offset,
-        });
+        entries.push(decode_idx_chunk(chunk));
     }
     Ok(entries)
+}
+
+#[inline]
+fn decode_idx_chunk(chunk: &[u8; 24]) -> SparseIndexEntry {
+    SparseIndexEntry {
+        capture_ordinal: u64::from_le_bytes(chunk[0..8].try_into().expect("8-byte slice")),
+        receipt_ns: u64::from_le_bytes(chunk[8..16].try_into().expect("8-byte slice")),
+        raw_offset: u64::from_le_bytes(chunk[16..24].try_into().expect("8-byte slice")),
+    }
+}
+
+fn read_idx_entry_at(file: &mut File, entry_idx: u64) -> Result<SparseIndexEntry, RecorderError> {
+    file.seek(SeekFrom::Start(entry_idx * 24))?;
+    let mut buf = [0u8; 24];
+    file.read_exact(&mut buf)?;
+    Ok(decode_idx_chunk(&buf))
+}
+
+fn idx_matches(entry: &SparseIndexEntry, target_ord: Option<u64>, target_ns: Option<u64>) -> bool {
+    if let Some(ord) = target_ord {
+        entry.capture_ordinal <= ord
+    } else if let Some(ts) = target_ns {
+        entry.receipt_ns < ts
+    } else {
+        true
+    }
+}
+
+fn search_single_idx_file(
+    idx_path: &Path,
+    target_ord: Option<u64>,
+    target_ns: Option<u64>,
+) -> Result<Option<SparseIndexEntry>, RecorderError> {
+    if !idx_path.exists() {
+        return Ok(None);
+    }
+    let mut f = File::open(idx_path)?;
+    let count = f.metadata()?.len() / 24;
+    if count == 0 {
+        return Ok(None);
+    }
+    if target_ord.is_none() && target_ns.is_none() {
+        return Ok(Some(read_idx_entry_at(&mut f, count - 1)?));
+    }
+    let mut lo = 0u64;
+    let mut hi = count;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let entry = read_idx_entry_at(&mut f, mid)?;
+        if idx_matches(&entry, target_ord, target_ns) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let chosen = lo.saturating_sub(1);
+    Ok(Some(read_idx_entry_at(&mut f, chosen)?))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -749,56 +935,72 @@ pub struct SparseIndexHit {
     pub entry: SparseIndexEntry,
 }
 
-/// Binary-searches `.idx` sidecars across a single `.tape` file or rolling segment directory to
-/// locate the nearest entry at or before a target capture_ordinal or receipt_ns in O(log K) time.
+/// Binary-searches `.idx` sidecars across a single `.tape` file or rolling segment directory in
+/// O(log S + log K) direct file seeks with O(1) memory (never loading entire `.idx` files into heap).
 pub fn locate_sparse_index_entry(
     tape_or_dir: impl AsRef<Path>,
     target_ordinal: Option<u64>,
     target_receipt_ns: Option<u64>,
 ) -> Result<Option<SparseIndexHit>, RecorderError> {
     let p = tape_or_dir.as_ref();
-    let files: Vec<(Option<String>, PathBuf)> = if p.is_dir() {
-        let raw = std::fs::read_to_string(p.join("segments_manifest.json"))?;
-        let manifest: SessionManifest = serde_json::from_str(&raw)?;
-        manifest
-            .segments
-            .into_iter()
-            .map(|name| {
-                let fp = p.join(&name);
-                (Some(name), fp)
-            })
-            .collect()
-    } else {
-        vec![(None, p.to_path_buf())]
-    };
-
-    let mut all_hits: Vec<SparseIndexHit> = Vec::new();
-    for (seg_name, seg_path) in files {
-        for entry in read_sparse_index(&seg_path)? {
-            all_hits.push(SparseIndexHit {
-                segment_name: seg_name.clone(),
-                entry,
-            });
-        }
+    if !p.is_dir() {
+        return Ok(search_single_idx_file(
+            &p.with_extension("idx"),
+            target_ordinal,
+            target_receipt_ns,
+        )?
+        .map(|entry| SparseIndexHit {
+            segment_name: None,
+            entry,
+        }));
     }
-    if all_hits.is_empty() {
+
+    let raw = std::fs::read_to_string(p.join("segments_manifest.json"))?;
+    let manifest: SessionManifest = serde_json::from_str(&raw)?;
+    let candidates: Vec<(String, PathBuf)> = manifest
+        .segments
+        .into_iter()
+        .filter_map(|name| {
+            let idx_path = p.join(&name).with_extension("idx");
+            let len = std::fs::metadata(&idx_path).ok()?.len();
+            (len >= 24).then_some((name, idx_path))
+        })
+        .collect();
+
+    if candidates.is_empty() {
         return Ok(None);
     }
 
-    let idx = if let Some(ord) = target_ordinal {
-        let pos = all_hits.partition_point(|h| h.entry.capture_ordinal <= ord);
-        pos.saturating_sub(1)
-    } else if let Some(ts) = target_receipt_ns {
-        let pos = all_hits.partition_point(|h| h.entry.receipt_ns <= ts);
-        pos.saturating_sub(1)
+    let seg_idx = if target_ordinal.is_none() && target_receipt_ns.is_none() {
+        candidates.len() - 1
     } else {
-        all_hits.len() - 1
+        let mut lo = 0usize;
+        let mut hi = candidates.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let mut f = File::open(&candidates[mid].1)?;
+            let first = read_idx_entry_at(&mut f, 0)?;
+            if idx_matches(&first, target_ordinal, target_receipt_ns) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo.saturating_sub(1)
     };
 
-    Ok(Some(all_hits[idx].clone()))
+    let (ref seg_name, ref idx_path) = candidates[seg_idx];
+    Ok(
+        search_single_idx_file(idx_path, target_ordinal, target_receipt_ns)?.map(|entry| {
+            SparseIndexHit {
+                segment_name: Some(seg_name.clone()),
+                entry,
+            }
+        }),
+    )
 }
 
-/// Constant-memory (`O(1)`) streaming tape reader yielding one validated `TapeRecord` at a time.
+/// Constant-memory (`O(1)`) streaming tape reader yielding zero-alloc borrowed slices or owned `TapeRecord`s.
 pub struct TapeStream {
     reader: BufReader<File>,
     format_version: u16,
@@ -816,6 +1018,8 @@ pub struct TapeStream {
     prev_ordinal: Option<u64>,
     hasher: Sha256,
     body_scratch: Vec<u8>,
+    decomp_scratch: Vec<u8>,
+    inst_buf: [u8; MAX_INSTRUMENT_LEN],
     finished: bool,
 }
 
@@ -843,7 +1047,10 @@ impl TapeStream {
             return Err(RecorderError::InvalidTapeMagic);
         }
         let format_version = u16::from_le_bytes([header[8], header[9]]);
-        if format_version != TAPE_FORMAT_VERSION_V1 && format_version != TAPE_FORMAT_VERSION {
+        if format_version != TAPE_FORMAT_VERSION_V1
+            && format_version != TAPE_FORMAT_VERSION_V2
+            && format_version != TAPE_FORMAT_VERSION
+        {
             return Err(RecorderError::UnsupportedTapeVersion {
                 expected: TAPE_FORMAT_VERSION,
                 found: format_version,
@@ -886,6 +1093,8 @@ impl TapeStream {
             prev_ordinal,
             hasher,
             body_scratch: Vec::with_capacity(4096),
+            decomp_scratch: Vec::with_capacity(8192),
+            inst_buf: [0u8; MAX_INSTRUMENT_LEN],
             finished: seek_to >= file_len,
         })
     }
@@ -908,12 +1117,14 @@ impl TapeStream {
             stored_payload_bytes: self.stored_payload_bytes,
             last_session_id: self.last_session_id,
             last_capture_ordinal: self.last_capture_ordinal,
+            last_segment_name: None,
             is_full_file_hash: self.is_full_file_hash,
             sha256_prefix,
         }
     }
 
-    fn read_next_internal(&mut self) -> Result<Option<TapeRecord>, RecorderError> {
+    /// Reads and verifies the next record with ZERO per-record heap allocation.
+    pub fn read_next_borrowed(&mut self) -> Result<Option<BorrowedTapeRecord<'_>>, RecorderError> {
         if self.finished || self.pos >= self.file_len {
             self.finished = true;
             return Ok(None);
@@ -930,13 +1141,15 @@ impl TapeStream {
         self.reader.read_exact(&mut len_buf)?;
         let body_len = u32::from_le_bytes(len_buf) as usize;
 
-        let prefix_len = if self.format_version == TAPE_FORMAT_VERSION_V1 {
-            FIXED_BODY_PREFIX_LEN_V1
-        } else {
-            FIXED_BODY_PREFIX_LEN_V2
+        let min_prefix = match self.format_version {
+            TAPE_FORMAT_VERSION_V1 => FIXED_BODY_PREFIX_LEN_V1,
+            TAPE_FORMAT_VERSION_V2 => FIXED_BODY_PREFIX_LEN_V2,
+            _ => MIN_BODY_PREFIX_LEN_V3 + 1,
         };
 
-        if !(prefix_len..=MAX_RECORD_RAW_BYTES + prefix_len + 1024).contains(&body_len) {
+        if !(min_prefix..=MAX_RECORD_RAW_BYTES + min_prefix + MAX_INSTRUMENT_LEN + 1024)
+            .contains(&body_len)
+        {
             return Err(RecorderError::CorruptInteriorRecord {
                 offset: self.pos,
                 capture_ordinal: None,
@@ -1004,20 +1217,54 @@ impl TapeStream {
                 actual_crc,
             },
         )?;
-        let inst_buf: [u8; 16] = self.body_scratch[35..51].try_into().expect("16-byte slice");
-        let instrument = decode_instrument(&inst_buf);
 
-        let (compression_flag, raw_len_offset) = if self.format_version == TAPE_FORMAT_VERSION_V1 {
-            (0u8, 51usize)
-        } else {
-            (self.body_scratch[51], 52usize)
-        };
+        let (inst_len, comp_flag, prefix_len, stored_len) =
+            if self.format_version >= TAPE_FORMAT_VERSION {
+                let ilen = usize::from(self.body_scratch[35]);
+                let hdr_total = MIN_BODY_PREFIX_LEN_V3 + ilen;
+                if ilen == 0 || ilen > MAX_INSTRUMENT_LEN || hdr_total > body_len {
+                    return Err(RecorderError::CorruptInteriorRecord {
+                        offset: self.pos,
+                        capture_ordinal: Some(capture_ordinal),
+                        expected_crc,
+                        actual_crc,
+                    });
+                }
+                let inst_raw = &self.body_scratch[36..36 + ilen];
+                if std::str::from_utf8(inst_raw).is_err() {
+                    return Err(RecorderError::CorruptInteriorRecord {
+                        offset: self.pos,
+                        capture_ordinal: Some(capture_ordinal),
+                        expected_crc,
+                        actual_crc,
+                    });
+                }
+                self.inst_buf[..ilen].copy_from_slice(inst_raw);
+                let cflag = self.body_scratch[36 + ilen];
+                let slen = u32::from_le_bytes(
+                    self.body_scratch[37 + ilen..41 + ilen]
+                        .try_into()
+                        .expect("4-byte slice"),
+                ) as usize;
+                (ilen, cflag, hdr_total, slen)
+            } else {
+                let raw_16: [u8; 16] = self.body_scratch[35..51].try_into().expect("16-byte slice");
+                let s = decode_legacy_instrument(&raw_16);
+                let ilen = s.len();
+                self.inst_buf[..ilen].copy_from_slice(s.as_bytes());
+                let (cflag, raw_len_off, plen) = if self.format_version == TAPE_FORMAT_VERSION_V1 {
+                    (0u8, 51usize, FIXED_BODY_PREFIX_LEN_V1)
+                } else {
+                    (self.body_scratch[51], 52usize, FIXED_BODY_PREFIX_LEN_V2)
+                };
+                let slen = u32::from_le_bytes(
+                    self.body_scratch[raw_len_off..raw_len_off + 4]
+                        .try_into()
+                        .expect("4-byte slice"),
+                ) as usize;
+                (ilen, cflag, plen, slen)
+            };
 
-        let stored_len = u32::from_le_bytes(
-            self.body_scratch[raw_len_offset..raw_len_offset + 4]
-                .try_into()
-                .expect("4-byte slice"),
-        ) as usize;
         if prefix_len + stored_len != body_len {
             return Err(RecorderError::CorruptInteriorRecord {
                 offset: self.pos,
@@ -1027,19 +1274,52 @@ impl TapeStream {
             });
         }
 
-        let payload_slice = &self.body_scratch[prefix_len..];
-        let raw_bytes = match compression_flag {
-            0 => payload_slice.to_vec(),
+        self.hasher.update(len_buf);
+        self.hasher.update(&self.body_scratch);
+        self.hasher.update(crc_buf);
+
+        let raw_len: usize;
+        let use_decomp = match comp_flag {
+            0 => {
+                raw_len = stored_len;
+                false
+            }
             1 => {
                 self.compressed_records += 1;
-                lz4_flex::block::decompress_size_prepended(payload_slice).map_err(|_| {
-                    RecorderError::CorruptInteriorRecord {
+                let payload = &self.body_scratch[prefix_len..];
+                if payload.len() < 4 {
+                    return Err(RecorderError::CorruptInteriorRecord {
                         offset: self.pos,
                         capture_ordinal: Some(capture_ordinal),
                         expected_crc,
                         actual_crc,
-                    }
-                })?
+                    });
+                }
+                let uncomp_len =
+                    u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+                if uncomp_len > MAX_RECORD_RAW_BYTES {
+                    return Err(RecorderError::CorruptInteriorRecord {
+                        offset: self.pos,
+                        capture_ordinal: Some(capture_ordinal),
+                        expected_crc,
+                        actual_crc,
+                    });
+                }
+                if self.decomp_scratch.len() < uncomp_len {
+                    self.decomp_scratch.resize(uncomp_len, 0);
+                }
+                let written = lz4_flex::block::decompress_into(
+                    &payload[4..],
+                    &mut self.decomp_scratch[..uncomp_len],
+                )
+                .map_err(|_| RecorderError::CorruptInteriorRecord {
+                    offset: self.pos,
+                    capture_ordinal: Some(capture_ordinal),
+                    expected_crc,
+                    actual_crc,
+                })?;
+                raw_len = written;
+                true
             }
             _ => {
                 return Err(RecorderError::CorruptInteriorRecord {
@@ -1051,20 +1331,23 @@ impl TapeStream {
             }
         };
 
-        self.hasher.update(len_buf);
-        self.hasher.update(&self.body_scratch);
-        self.hasher.update(crc_buf);
-
         let raw_offset = self.pos;
         let next_offset = self.pos + needed;
         self.pos = next_offset;
         self.records_read += 1;
         self.stored_payload_bytes += stored_len as u64;
-        self.raw_payload_bytes += raw_bytes.len() as u64;
+        self.raw_payload_bytes += raw_len as u64;
         self.last_session_id = Some(session_id);
         self.last_capture_ordinal = Some(capture_ordinal);
 
-        Ok(Some(TapeRecord {
+        let raw_bytes = if use_decomp {
+            &self.decomp_scratch[..raw_len]
+        } else {
+            &self.body_scratch[prefix_len..prefix_len + raw_len]
+        };
+        let instrument = std::str::from_utf8(&self.inst_buf[..inst_len]).unwrap_or("");
+
+        Ok(Some(BorrowedTapeRecord {
             raw_offset,
             next_offset,
             session_id,
@@ -1083,8 +1366,8 @@ impl Iterator for TapeStream {
     type Item = Result<TapeRecord, RecorderError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        match self.read_next_internal() {
-            Ok(Some(rec)) => Some(Ok(rec)),
+        match self.read_next_borrowed() {
+            Ok(Some(rec)) => Some(Ok(rec.to_owned_record())),
             Ok(None) => None,
             Err(e) => {
                 self.finished = true;
@@ -1111,6 +1394,7 @@ pub struct MultiTapeStream {
     last_capture_ordinal: Option<u64>,
     last_durable_offset: u64,
     last_file_len: u64,
+    last_segment_name: Option<String>,
     format_version: u16,
     created_utc_ns: u64,
     digest_chain: Sha256,
@@ -1164,6 +1448,11 @@ impl MultiTapeStream {
         let format_version = first.format_version();
         let created_utc_ns = first.created_utc_ns;
         let is_full = start_idx == 0 && first.is_full_file_hash;
+        let init_seg = paths
+            .get(start_idx)
+            .and_then(|item| item.file_name())
+            .and_then(|s| s.to_str())
+            .map(ToString::to_string);
 
         Ok(Self {
             paths,
@@ -1180,6 +1469,7 @@ impl MultiTapeStream {
             last_capture_ordinal: None,
             last_durable_offset: 0,
             last_file_len: 0,
+            last_segment_name: init_seg,
             format_version,
             created_utc_ns,
             digest_chain: Sha256::new(),
@@ -1196,10 +1486,66 @@ impl MultiTapeStream {
             .map(ToString::to_string)
     }
 
+    /// Streams records zero-allocation across all segments, invoking `f` with borrowed bytes and current segment name.
+    pub fn for_each_borrowed<F>(&mut self, mut f: F) -> Result<(), RecorderError>
+    where
+        F: FnMut(BorrowedTapeRecord<'_>, Option<&str>) -> Result<ControlFlow<()>, RecorderError>,
+    {
+        loop {
+            let Some(cur) = self.current.as_mut() else {
+                return Ok(());
+            };
+            let seg_name = self
+                .paths
+                .get(self.current_path_idx)
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str());
+
+            let mut stop_early = false;
+            loop {
+                match cur.read_next_borrowed() {
+                    Ok(Some(rec)) => {
+                        self.prev_ordinal = Some(rec.capture_ordinal);
+                        match f(rec, seg_name)? {
+                            ControlFlow::Continue(()) => {}
+                            ControlFlow::Break(()) => {
+                                stop_early = true;
+                                break;
+                            }
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        self.current = None;
+                        return Err(e);
+                    }
+                }
+            }
+            if stop_early {
+                return Ok(());
+            }
+
+            if let Some(finished) = self.current.take() {
+                let finished_name = self.active_segment_name();
+                let s = finished.finish_stats();
+                self.accumulate_segment_stats(s, finished_name);
+            }
+            if self.next_path_idx >= self.paths.len() {
+                return Ok(());
+            }
+            let idx = self.next_path_idx;
+            let path = &self.paths[idx];
+            self.current_path_idx = idx;
+            self.next_path_idx += 1;
+            self.current = Some(TapeStream::open_with_prev(path, 0, self.prev_ordinal)?);
+        }
+    }
+
     pub fn finish_stats(mut self) -> TapeStreamStats {
         if let Some(cur) = self.current.take() {
+            let active_name = self.active_segment_name();
             let s = cur.finish_stats();
-            self.accumulate_segment_stats(s);
+            self.accumulate_segment_stats(s, active_name);
         }
         let sha256_prefix = if self.paths.len() == 1 {
             self.first_digest
@@ -1219,12 +1565,13 @@ impl MultiTapeStream {
             stored_payload_bytes: self.stored_payload_bytes,
             last_session_id: self.last_session_id,
             last_capture_ordinal: self.last_capture_ordinal,
+            last_segment_name: self.last_segment_name,
             is_full_file_hash: self.is_full_file_hash,
             sha256_prefix,
         }
     }
 
-    fn accumulate_segment_stats(&mut self, s: TapeStreamStats) {
+    fn accumulate_segment_stats(&mut self, s: TapeStreamStats, seg_name: Option<String>) {
         if self.first_digest.is_none() {
             self.first_digest = Some(s.sha256_prefix.clone());
         }
@@ -1235,6 +1582,9 @@ impl MultiTapeStream {
         self.torn_tail_bytes += s.torn_tail_bytes;
         self.last_durable_offset = s.durable_end_offset;
         self.last_file_len = s.file_len;
+        if seg_name.is_some() {
+            self.last_segment_name = seg_name;
+        }
         if s.last_session_id.is_some() {
             self.last_session_id = s.last_session_id;
         }
@@ -1263,8 +1613,9 @@ impl Iterator for MultiTapeStream {
                 }
                 None => {
                     if let Some(finished) = self.current.take() {
+                        let finished_name = self.active_segment_name();
                         let s = finished.finish_stats();
-                        self.accumulate_segment_stats(s);
+                        self.accumulate_segment_stats(s, finished_name);
                     }
                     if self.next_path_idx >= self.paths.len() {
                         return None;
@@ -1318,6 +1669,24 @@ impl UnifiedTapeStream {
         match self {
             Self::Single(_) => None,
             Self::Multi(m) => m.active_segment_name(),
+        }
+    }
+
+    /// Streams records zero-allocation across single file or segment directory.
+    pub fn for_each_borrowed<F>(&mut self, mut f: F) -> Result<(), RecorderError>
+    where
+        F: FnMut(BorrowedTapeRecord<'_>, Option<&str>) -> Result<ControlFlow<()>, RecorderError>,
+    {
+        match self {
+            Self::Single(s) => {
+                while let Some(rec) = s.read_next_borrowed()? {
+                    if let ControlFlow::Break(()) = f(rec, None)? {
+                        break;
+                    }
+                }
+                Ok(())
+            }
+            Self::Multi(m) => m.for_each_borrowed(f),
         }
     }
 

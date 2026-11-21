@@ -11,7 +11,7 @@ pub const FIXED_DECIMALS: usize = 8;
 pub const COMPACT_TOKEN_CAP: usize = 32;
 
 /// Explicit declaration of where the local receipt clock is sampled on capture.
-pub const CLOCK_SAMPLING_POLICY: &str = "Sampled via SystemTime::now() UTC nanoseconds at ingress frame receipt prior to per-venue bounded mpsc channel enqueue; total cross-restart observation order uses persisted monotonic capture_ordinal.";
+pub const CLOCK_SAMPLING_POLICY: &str = "Sampled via SystemTime::now() UTC nanoseconds at ingress frame receipt prior to per-venue bounded queue enqueue drained by a dedicated non-Tokio OS writer thread; total cross-restart observation order uses persisted monotonic capture_ordinal.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[repr(u8)]
