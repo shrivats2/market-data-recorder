@@ -1,12 +1,13 @@
+use std::ops::ControlFlow;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::adapter::decode_record_events;
+use crate::adapter::{AdapterScratch, BorrowedVenueEvent, decode_record_with_scratch};
 use crate::checkpoint::ReplayCheckpoint;
 use crate::error::RecorderError;
 use crate::reducer::{BinanceBookState, DualVenueReducer, KrakenBookState};
-use crate::tape::{TapeRecord, UnifiedTapeStream, locate_sparse_index_entry};
+use crate::tape::{UnifiedTapeStream, locate_sparse_index_entry};
 use crate::types::{BookValidity, FIXED_SCALE, Incident, InvalidReason, TopOfBook, Venue};
 
 pub const DEFAULT_STALENESS_THRESHOLD_MS: u64 = 1_000;
@@ -31,9 +32,13 @@ pub struct VenueAsOfSnapshot {
     pub validity: BookValidity,
     pub stale: bool,
     pub age_ms: Option<u64>,
+    #[serde(default)]
+    pub venue_age_ms: Option<u64>,
     pub usable: bool,
     pub last_ordinal: Option<u64>,
     pub last_receipt_ns: Option<u64>,
+    #[serde(default)]
+    pub last_venue_time_ns: Option<u64>,
     pub last_update_id: Option<u64>,
     pub last_checksum: Option<u32>,
     pub duplicates_ignored: u64,
@@ -134,6 +139,9 @@ fn snapshot_binance(
     let age_ms = state
         .last_receipt_ns
         .map(|ts| eval_receipt_ns.saturating_sub(ts) / 1_000_000);
+    let venue_age_ms = state
+        .last_venue_time_ns
+        .map(|vt| eval_receipt_ns.saturating_sub(vt) / 1_000_000);
     let stale = age_ms.is_some_and(|age| age > staleness_threshold_ms);
     let usable = matches!(state.validity, BookValidity::Valid) && !stale;
     VenueAsOfSnapshot {
@@ -141,9 +149,11 @@ fn snapshot_binance(
         validity: state.validity.clone(),
         stale,
         age_ms,
+        venue_age_ms,
         usable,
         last_ordinal: state.last_ordinal,
         last_receipt_ns: state.last_receipt_ns,
+        last_venue_time_ns: state.last_venue_time_ns,
         last_update_id: state.last_update_id,
         last_checksum: None,
         duplicates_ignored: state.duplicates_ignored,
@@ -161,6 +171,9 @@ fn snapshot_kraken(
     let age_ms = state
         .last_receipt_ns
         .map(|ts| eval_receipt_ns.saturating_sub(ts) / 1_000_000);
+    let venue_age_ms = state
+        .last_venue_time_ns
+        .map(|vt| eval_receipt_ns.saturating_sub(vt) / 1_000_000);
     let stale = age_ms.is_some_and(|age| age > staleness_threshold_ms);
     let usable = matches!(state.validity, BookValidity::Valid) && !stale;
     VenueAsOfSnapshot {
@@ -168,9 +181,11 @@ fn snapshot_kraken(
         validity: state.validity.clone(),
         stale,
         age_ms,
+        venue_age_ms,
         usable,
         last_ordinal: state.last_ordinal,
         last_receipt_ns: state.last_receipt_ns,
+        last_venue_time_ns: state.last_venue_time_ns,
         last_update_id: None,
         last_checksum: state.last_checksum,
         duplicates_ignored: state.duplicates_ignored,
@@ -307,29 +322,42 @@ pub fn replay_tape(
 
     let mut stream =
         UnifiedTapeStream::open_at(&tape_path, start_segment.as_deref(), start_offset)?;
+    let mut scratch = AdapterScratch::new();
     let mut records_replayed = 0usize;
     let mut last_segment_name = stream.active_segment_name().or(start_segment);
-    while let Some(item) = stream.next() {
-        let rec = item?;
+
+    stream.for_each_borrowed(|rec, seg_name| {
         if let Some(target) = stop_at {
             match target {
-                AsOfTarget::Ordinal(max_ord) if rec.capture_ordinal > max_ord => break,
-                AsOfTarget::ReceiptNs(max_ns) if rec.receipt_ns > max_ns => break,
+                AsOfTarget::Ordinal(max_ord) if rec.capture_ordinal > max_ord => {
+                    return Ok(ControlFlow::Break(()));
+                }
+                AsOfTarget::ReceiptNs(max_ns) if rec.receipt_ns > max_ns => {
+                    return Ok(ControlFlow::Break(()));
+                }
                 _ => {}
             }
         }
         if rec.instrument != instrument {
-            continue;
+            return Ok(ControlFlow::Continue(()));
         }
-        if let Some(seg) = stream.active_segment_name() {
-            last_segment_name = Some(seg);
+        if let Some(seg) = seg_name
+            && last_segment_name.as_deref() != Some(seg)
+        {
+            last_segment_name = Some(seg.to_string());
         }
-        let events = decode_record_events(rec.venue, rec.channel, &rec.raw_bytes)?;
-        for event in events {
-            reducer.apply_event(&rec, event);
-        }
+        decode_record_with_scratch(
+            rec.venue,
+            rec.channel,
+            rec.raw_bytes,
+            &mut scratch,
+            |event: BorrowedVenueEvent<'_>| {
+                reducer.apply_borrowed_event(&rec, event);
+            },
+        )?;
         records_replayed += 1;
-    }
+        Ok(ControlFlow::Continue(()))
+    })?;
     let stats = stream.finish_stats();
 
     if let Some(save_path) = save_checkpoint_path {
@@ -338,12 +366,15 @@ pub fn replay_tape(
                 "cannot combine --save-checkpoint with bounded --as-of replay".into(),
             ));
         }
-        let offset = if records_replayed == 0 {
-            stats.durable_end_offset
+        let (ckpt_segment, offset) = if records_replayed == 0 {
+            (
+                stats.last_segment_name.clone().or(last_segment_name),
+                stats.durable_end_offset,
+            )
         } else {
-            reducer.last_raw_offset
+            (last_segment_name, reducer.last_raw_offset)
         };
-        let ckpt = reducer.to_checkpoint_with_segment(last_segment_name, offset);
+        let ckpt = reducer.to_checkpoint_with_segment(ckpt_segment, offset);
         ckpt.save_atomic(save_path)?;
     }
 
@@ -418,33 +449,35 @@ pub fn scan_raw_from_index(
     let mut first_ord = None;
     let mut last_ord = None;
 
-    for item in &mut stream {
-        let rec: TapeRecord = item?;
-        let matches = match target {
-            AsOfTarget::Ordinal(o) => rec.capture_ordinal >= o,
-            AsOfTarget::ReceiptNs(ts) => rec.receipt_ns >= ts,
-        };
-        if !matches {
-            continue;
-        }
-        if first_ord.is_none() {
-            first_ord = Some(rec.capture_ordinal);
-        }
-        last_ord = Some(rec.capture_ordinal);
-        records.push(RawFramePreview {
-            capture_ordinal: rec.capture_ordinal,
-            session_id: rec.session_id,
-            receipt_ns: rec.receipt_ns,
-            venue_time_ns: rec.venue_time_ns,
-            venue: rec.venue,
-            channel: rec.channel,
-            instrument: rec.instrument,
-            raw_offset: rec.raw_offset,
-            payload_utf8: String::from_utf8_lossy(&rec.raw_bytes).into_owned(),
-        });
-        if records.len() >= limit {
-            break;
-        }
+    if limit > 0 {
+        stream.for_each_borrowed(|rec, _seg_name| {
+            let matches = match target {
+                AsOfTarget::Ordinal(o) => rec.capture_ordinal >= o,
+                AsOfTarget::ReceiptNs(ts) => rec.receipt_ns >= ts,
+            };
+            if !matches {
+                return Ok(ControlFlow::Continue(()));
+            }
+            if first_ord.is_none() {
+                first_ord = Some(rec.capture_ordinal);
+            }
+            last_ord = Some(rec.capture_ordinal);
+            records.push(RawFramePreview {
+                capture_ordinal: rec.capture_ordinal,
+                session_id: rec.session_id,
+                receipt_ns: rec.receipt_ns,
+                venue_time_ns: rec.venue_time_ns,
+                venue: rec.venue,
+                channel: rec.channel,
+                instrument: rec.instrument.to_string(),
+                raw_offset: rec.raw_offset,
+                payload_utf8: String::from_utf8_lossy(rec.raw_bytes).into_owned(),
+            });
+            if records.len() >= limit {
+                return Ok(ControlFlow::Break(()));
+            }
+            Ok(ControlFlow::Continue(()))
+        })?;
     }
 
     Ok(IndexedRawWindow {

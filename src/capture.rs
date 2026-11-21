@@ -1,12 +1,10 @@
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
-use tokio::sync::mpsc::error::TrySendError;
-use tokio::task::JoinHandle;
 
 use crate::error::RecorderError;
 use crate::tape::{TapeSink, now_utc_ns};
@@ -128,38 +126,71 @@ impl PendingLossWindow {
     }
 }
 
-/// Thread-safe cloneable ingress handle routing Binance and Kraken frames into separate bounded queues.
+#[derive(Debug)]
+struct SharedWriterState {
+    capacity_per_venue: usize,
+    binance_queue: VecDeque<InboundFrame>,
+    kraken_queue: VecDeque<InboundFrame>,
+    binance_loss: PendingLossWindow,
+    kraken_loss: PendingLossWindow,
+    closed: bool,
+}
+
+/// Thread-safe cloneable ingress handle routing Binance and Kraken frames into isolated per-venue
+/// bounded queues drained asynchronously by a dedicated non-Tokio OS disk writer thread.
 #[derive(Clone)]
 pub struct CaptureIngress {
-    binance_tx: mpsc::Sender<InboundFrame>,
-    kraken_tx: mpsc::Sender<InboundFrame>,
+    shared: Arc<(Mutex<SharedWriterState>, Condvar)>,
     queue_capacity_per_venue: usize,
     binance_seq: Arc<AtomicU64>,
     kraken_seq: Arc<AtomicU64>,
-    binance_loss: Arc<Mutex<PendingLossWindow>>,
-    kraken_loss: Arc<Mutex<PendingLossWindow>>,
 }
 
 impl CaptureIngress {
     pub fn try_submit(&self, frame: InboundFrame) -> EnqueueOutcome {
         let venue = frame.venue;
-        let (tx, seq_counter, loss_slot) = match venue {
-            Venue::Binance => (&self.binance_tx, &self.binance_seq, &self.binance_loss),
-            Venue::Kraken => (&self.kraken_tx, &self.kraken_seq, &self.kraken_loss),
+        let seq_counter = match venue {
+            Venue::Binance => &self.binance_seq,
+            Venue::Kraken => &self.kraken_seq,
         };
         let seq = seq_counter.fetch_add(1, Ordering::Relaxed) + 1;
-        match tx.try_send(frame) {
-            Ok(()) => EnqueueOutcome::Enqueued { ingress_seq: seq },
-            Err(TrySendError::Full(dropped)) | Err(TrySendError::Closed(dropped)) => {
-                if let Ok(mut guard) = loss_slot.lock() {
-                    guard.record_drop(seq, &dropped.instrument);
-                }
-                EnqueueOutcome::DroppedOverflow {
-                    venue,
-                    ingress_seq: seq,
-                    queue_capacity: self.queue_capacity_per_venue,
-                }
+
+        let (lock, cv) = &*self.shared;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.closed {
+            match venue {
+                Venue::Binance => guard.binance_loss.record_drop(seq, &frame.instrument),
+                Venue::Kraken => guard.kraken_loss.record_drop(seq, &frame.instrument),
             }
+            cv.notify_one();
+            return EnqueueOutcome::DroppedOverflow {
+                venue,
+                ingress_seq: seq,
+                queue_capacity: self.queue_capacity_per_venue,
+            };
+        }
+
+        let state = &mut *guard;
+        let cap = state.capacity_per_venue;
+        let (queue, loss) = match venue {
+            Venue::Binance => (&mut state.binance_queue, &mut state.binance_loss),
+            Venue::Kraken => (&mut state.kraken_queue, &mut state.kraken_loss),
+        };
+        if queue.len() >= cap {
+            loss.record_drop(seq, &frame.instrument);
+            cv.notify_one();
+            EnqueueOutcome::DroppedOverflow {
+                venue,
+                ingress_seq: seq,
+                queue_capacity: self.queue_capacity_per_venue,
+            }
+        } else {
+            queue.push_back(frame);
+            cv.notify_one();
+            EnqueueOutcome::Enqueued { ingress_seq: seq }
         }
     }
 
@@ -169,18 +200,32 @@ impl CaptureIngress {
 }
 
 pub struct CaptureHandle {
-    join: JoinHandle<Result<CaptureStats, RecorderError>>,
+    shared: Arc<(Mutex<SharedWriterState>, Condvar)>,
+    thread: std::thread::JoinHandle<Result<CaptureStats, RecorderError>>,
     binance_seq: Arc<AtomicU64>,
     kraken_seq: Arc<AtomicU64>,
 }
 
 impl CaptureHandle {
     pub async fn finish(self, ingress: CaptureIngress) -> Result<CaptureStats, RecorderError> {
+        {
+            let (lock, cv) = &*self.shared;
+            let mut guard = match lock.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.closed = true;
+            cv.notify_all();
+        }
         drop(ingress);
-        let mut stats = self
-            .join
-            .await
-            .map_err(|e| RecorderError::Io(std::io::Error::other(e.to_string())))??;
+        let thread = self.thread;
+        let mut stats = tokio::task::spawn_blocking(move || {
+            thread
+                .join()
+                .map_err(|_| RecorderError::Io(std::io::Error::other("writer thread panicked")))?
+        })
+        .await
+        .map_err(|e| RecorderError::Io(std::io::Error::other(e.to_string())))??;
         stats.submitted_frames =
             self.binance_seq.load(Ordering::Relaxed) + self.kraken_seq.load(Ordering::Relaxed);
         Ok(stats)
@@ -246,174 +291,173 @@ pub fn start_bounded_capture_with_options(
     let recovered_torn_bytes = sink.recovered_torn_bytes();
     let used_fast_tail_recovery = sink.used_fast_tail_recovery();
 
-    let (binance_tx, mut binance_rx) = mpsc::channel::<InboundFrame>(queue_capacity_per_venue);
-    let (kraken_tx, mut kraken_rx) = mpsc::channel::<InboundFrame>(queue_capacity_per_venue);
+    let shared = Arc::new((
+        Mutex::new(SharedWriterState {
+            capacity_per_venue: queue_capacity_per_venue,
+            binance_queue: VecDeque::with_capacity(queue_capacity_per_venue.min(1024)),
+            kraken_queue: VecDeque::with_capacity(queue_capacity_per_venue.min(1024)),
+            binance_loss: PendingLossWindow::default(),
+            kraken_loss: PendingLossWindow::default(),
+            closed: false,
+        }),
+        Condvar::new(),
+    ));
     let binance_seq = Arc::new(AtomicU64::new(0));
     let kraken_seq = Arc::new(AtomicU64::new(0));
-    let binance_loss = Arc::new(Mutex::new(PendingLossWindow::default()));
-    let kraken_loss = Arc::new(Mutex::new(PendingLossWindow::default()));
-
-    let b_loss_reader = Arc::clone(&binance_loss);
-    let k_loss_reader = Arc::clone(&kraken_loss);
     let flush_batch = flush_batch_records.max(1);
+    let flush_interval = flush_interval.max(Duration::from_millis(20));
 
-    let join = tokio::spawn(async move {
-        let mut persisted_frames = 0u64;
-        let mut persisted_loss_markers = 0u64;
-        let mut periodic_flushes = 0u64;
-        let mut unflushed = 0usize;
-        let mut binance_dropped = 0u64;
-        let mut kraken_dropped = 0u64;
-        let mut dropped_intervals = Vec::new();
-        let mut binance_open = true;
-        let mut kraken_open = true;
-        let mut tick = tokio::time::interval(flush_interval.max(Duration::from_millis(20)));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let shared_worker = Arc::clone(&shared);
+    let thread = std::thread::Builder::new()
+        .name("mdr-tape-writer".into())
+        .spawn(move || -> Result<CaptureStats, RecorderError> {
+            let mut persisted_frames = 0u64;
+            let mut persisted_loss_markers = 0u64;
+            let mut periodic_flushes = 0u64;
+            let mut unflushed = 0usize;
+            let mut binance_dropped = 0u64;
+            let mut kraken_dropped = 0u64;
+            let mut dropped_intervals = Vec::new();
+            let mut prefer_kraken = false;
+            let mut last_flush = Instant::now();
 
-        while binance_open || kraken_open {
-            tokio::select! {
-                _ = tick.tick() => {
-                    if unflushed > 0 {
-                        sink.flush()?;
-                        unflushed = 0;
-                        periodic_flushes += 1;
+            let (lock, cv) = &*shared_worker;
+            loop {
+                let (frame_opt, b_loss, k_loss, done) = {
+                    let mut guard = match lock.lock() {
+                        Ok(g) => g,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    while guard.binance_queue.is_empty()
+                        && guard.kraken_queue.is_empty()
+                        && guard.binance_loss.count == 0
+                        && guard.kraken_loss.count == 0
+                        && !guard.closed
+                    {
+                        let wait_dur = flush_interval.saturating_sub(last_flush.elapsed());
+                        if wait_dur.is_zero() {
+                            break;
+                        }
+                        let (g, res) = match cv.wait_timeout(guard, wait_dur) {
+                            Ok(pair) => pair,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        guard = g;
+                        if res.timed_out() {
+                            break;
+                        }
                     }
+
+                    let b_loss = guard.binance_loss.take();
+                    let k_loss = guard.kraken_loss.take();
+                    let frame_opt = if prefer_kraken {
+                        guard
+                            .kraken_queue
+                            .pop_front()
+                            .or_else(|| guard.binance_queue.pop_front())
+                    } else {
+                        guard
+                            .binance_queue
+                            .pop_front()
+                            .or_else(|| guard.kraken_queue.pop_front())
+                    };
+                    prefer_kraken = !prefer_kraken;
+                    let done = guard.closed
+                        && guard.binance_queue.is_empty()
+                        && guard.kraken_queue.is_empty()
+                        && guard.binance_loss.count == 0
+                        && guard.kraken_loss.count == 0
+                        && frame_opt.is_none()
+                        && b_loss.is_none()
+                        && k_loss.is_none();
+                    (frame_opt, b_loss, k_loss, done)
+                };
+
+                if let Some(loss) = b_loss {
+                    write_loss_record(&mut sink, Venue::Binance, &loss)?;
+                    persisted_loss_markers += 1;
+                    binance_dropped += loss.0;
+                    dropped_intervals.push((Venue::Binance, loss.1, loss.2));
+                    unflushed += 1;
                 }
-                maybe_b = recv_if_open(binance_open, &mut binance_rx) => {
-                    match maybe_b {
-                        Some(frame) => {
-                            if let Some(delay) = binance_step_delay {
-                                tokio::time::sleep(delay).await;
-                            }
-                            if let Some(loss) = drain_pending_loss(&b_loss_reader) {
-                                write_loss_record(&mut sink, Venue::Binance, &loss)?;
-                                persisted_loss_markers += 1;
-                                binance_dropped += loss.0;
-                                dropped_intervals.push((Venue::Binance, loss.1, loss.2));
-                                unflushed += 1;
-                            }
-                            sink.append_fast(
-                                frame.venue,
-                                frame.channel,
-                                &frame.instrument,
-                                frame.receipt_ns,
-                                frame.venue_time_ns,
-                                &frame.raw_bytes,
-                            )?;
-                            persisted_frames += 1;
-                            unflushed += 1;
-                            if unflushed >= flush_batch {
-                                sink.flush()?;
-                                unflushed = 0;
-                                periodic_flushes += 1;
-                            }
-                        }
-                        None => {
-                            binance_open = false;
-                            if let Some(loss) = drain_pending_loss(&b_loss_reader) {
-                                write_loss_record(&mut sink, Venue::Binance, &loss)?;
-                                persisted_loss_markers += 1;
-                                binance_dropped += loss.0;
-                                dropped_intervals.push((Venue::Binance, loss.1, loss.2));
-                            }
-                        }
-                    }
+                if let Some(loss) = k_loss {
+                    write_loss_record(&mut sink, Venue::Kraken, &loss)?;
+                    persisted_loss_markers += 1;
+                    kraken_dropped += loss.0;
+                    dropped_intervals.push((Venue::Kraken, loss.1, loss.2));
+                    unflushed += 1;
                 }
-                maybe_k = recv_if_open(kraken_open, &mut kraken_rx) => {
-                    match maybe_k {
-                        Some(frame) => {
-                            if let Some(delay) = kraken_step_delay {
-                                tokio::time::sleep(delay).await;
-                            }
-                            if let Some(loss) = drain_pending_loss(&k_loss_reader) {
-                                write_loss_record(&mut sink, Venue::Kraken, &loss)?;
-                                persisted_loss_markers += 1;
-                                kraken_dropped += loss.0;
-                                dropped_intervals.push((Venue::Kraken, loss.1, loss.2));
-                                unflushed += 1;
-                            }
-                            sink.append_fast(
-                                frame.venue,
-                                frame.channel,
-                                &frame.instrument,
-                                frame.receipt_ns,
-                                frame.venue_time_ns,
-                                &frame.raw_bytes,
-                            )?;
-                            persisted_frames += 1;
-                            unflushed += 1;
-                            if unflushed >= flush_batch {
-                                sink.flush()?;
-                                unflushed = 0;
-                                periodic_flushes += 1;
-                            }
-                        }
-                        None => {
-                            kraken_open = false;
-                            if let Some(loss) = drain_pending_loss(&k_loss_reader) {
-                                write_loss_record(&mut sink, Venue::Kraken, &loss)?;
-                                persisted_loss_markers += 1;
-                                kraken_dropped += loss.0;
-                                dropped_intervals.push((Venue::Kraken, loss.1, loss.2));
-                            }
-                        }
+
+                if let Some(frame) = frame_opt {
+                    let delay = match frame.venue {
+                        Venue::Binance => binance_step_delay,
+                        Venue::Kraken => kraken_step_delay,
+                    };
+                    if let Some(d) = delay {
+                        std::thread::sleep(d);
                     }
+                    sink.append_fast(
+                        frame.venue,
+                        frame.channel,
+                        &frame.instrument,
+                        frame.receipt_ns,
+                        frame.venue_time_ns,
+                        &frame.raw_bytes,
+                    )?;
+                    persisted_frames += 1;
+                    unflushed += 1;
+                }
+
+                if unflushed >= flush_batch
+                    || (unflushed > 0 && last_flush.elapsed() >= flush_interval)
+                {
+                    sink.flush()?;
+                    unflushed = 0;
+                    last_flush = Instant::now();
+                    periodic_flushes += 1;
+                }
+
+                if done {
+                    break;
                 }
             }
-        }
 
-        sink.flush()?;
-        let last_capture_ordinal = sink.next_capture_ordinal().saturating_sub(1);
+            sink.flush()?;
+            let last_capture_ordinal = sink.next_capture_ordinal().saturating_sub(1);
 
-        Ok(CaptureStats {
-            session_id,
-            queue_capacity_per_venue,
-            submitted_frames: 0,
-            persisted_frames,
-            persisted_loss_markers,
-            periodic_flushes,
-            dropped_frames: binance_dropped + kraken_dropped,
-            binance_dropped_frames: binance_dropped,
-            kraken_dropped_frames: kraken_dropped,
-            dropped_intervals,
-            recovered_torn_bytes,
-            used_fast_tail_recovery,
-            final_durable_offset: sink.durable_offset(),
-            last_capture_ordinal,
+            Ok(CaptureStats {
+                session_id,
+                queue_capacity_per_venue,
+                submitted_frames: 0,
+                persisted_frames,
+                persisted_loss_markers,
+                periodic_flushes,
+                dropped_frames: binance_dropped + kraken_dropped,
+                binance_dropped_frames: binance_dropped,
+                kraken_dropped_frames: kraken_dropped,
+                dropped_intervals,
+                recovered_torn_bytes,
+                used_fast_tail_recovery,
+                final_durable_offset: sink.durable_offset(),
+                last_capture_ordinal,
+            })
         })
-    });
+        .map_err(RecorderError::Io)?;
 
     Ok((
         CaptureIngress {
-            binance_tx,
-            kraken_tx,
+            shared: Arc::clone(&shared),
             queue_capacity_per_venue,
             binance_seq: Arc::clone(&binance_seq),
             kraken_seq: Arc::clone(&kraken_seq),
-            binance_loss,
-            kraken_loss,
         },
         CaptureHandle {
-            join,
+            shared,
+            thread,
             binance_seq,
             kraken_seq,
         },
     ))
-}
-
-async fn recv_if_open(open: bool, rx: &mut mpsc::Receiver<InboundFrame>) -> Option<InboundFrame> {
-    if !open {
-        std::future::pending().await
-    } else {
-        rx.recv().await
-    }
-}
-
-fn drain_pending_loss(pending: &Arc<Mutex<PendingLossWindow>>) -> Option<(u64, u64, u64, String)> {
-    match pending.lock() {
-        Ok(mut guard) => guard.take(),
-        Err(poisoned) => poisoned.into_inner().take(),
-    }
 }
 
 fn write_loss_record(

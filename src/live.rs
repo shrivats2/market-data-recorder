@@ -9,14 +9,14 @@ use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::adapter::decode_record_events;
+use crate::adapter::{AdapterScratch, decode_record_with_scratch};
 use crate::capture::{
     CaptureStats, DEFAULT_FLUSH_BATCH_RECORDS, DEFAULT_FLUSH_INTERVAL_MS, InboundFrame,
     start_bounded_capture_with_options,
 };
 use crate::error::RecorderError;
 use crate::reducer::DualVenueReducer;
-use crate::tape::{TapeRecord, now_utc_ns};
+use crate::tape::{BorrowedTapeRecord, now_utc_ns};
 use crate::types::{BookValidity, Channel, InvalidReason, Venue, parse_rfc3339_ns};
 
 #[derive(Debug, Clone)]
@@ -42,10 +42,18 @@ impl LivePair {
                     "expected INST=binance_sym:kraken_pair in '{spec}'"
                 ))
             })?;
+            let inst_t = inst.trim();
+            let b_t = b_sym.trim();
+            let k_t = k_pair.trim();
+            if inst_t.is_empty() || b_t.is_empty() || k_t.is_empty() {
+                return Err(RecorderError::InvalidArgument(format!(
+                    "empty component in pair override '{spec}'"
+                )));
+            }
             return Ok(Self {
-                instrument: inst.trim().to_string(),
-                binance_symbol: b_sym.trim().to_ascii_lowercase(),
-                kraken_pair: k_pair.trim().to_string(),
+                instrument: inst_t.to_string(),
+                binance_symbol: b_t.to_ascii_lowercase(),
+                kraken_pair: k_t.to_string(),
                 binance_rest_url: None,
             });
         }
@@ -82,6 +90,7 @@ pub struct LiveCaptureConfig {
     pub binance_ws_url: Option<String>,
     pub binance_rest_base_url: String,
     pub kraken_ws_url: String,
+    pub kraken_book_depth: u32,
     pub queue_capacity_per_venue: usize,
     pub duration: Duration,
     pub idle_read_timeout: Duration,
@@ -98,6 +107,7 @@ impl LiveCaptureConfig {
             vec!["BTC-USDT".to_string()],
             duration_secs,
         )
+        .expect("static BTC-USDT spec is valid")
     }
 
     pub fn public_pairs(
@@ -106,13 +116,18 @@ impl LiveCaptureConfig {
         max_segment_bytes: Option<u64>,
         specs: Vec<String>,
         duration_secs: u64,
-    ) -> Self {
-        let pairs = specs
-            .into_iter()
-            .filter_map(|s| LivePair::parse_spec(&s).ok())
-            .collect();
+    ) -> Result<Self, RecorderError> {
+        let mut pairs = Vec::with_capacity(specs.len());
+        for s in specs {
+            pairs.push(LivePair::parse_spec(&s)?);
+        }
+        if pairs.is_empty() {
+            return Err(RecorderError::InvalidArgument(
+                "LiveCaptureConfig requires at least one valid pair".into(),
+            ));
+        }
 
-        Self {
+        Ok(Self {
             tape_or_dir,
             manifest_path,
             max_segment_bytes,
@@ -120,12 +135,13 @@ impl LiveCaptureConfig {
             binance_ws_url: None,
             binance_rest_base_url: "https://api.binance.com/api/v3/depth".into(),
             kraken_ws_url: "wss://ws.kraken.com/v2".into(),
+            kraken_book_depth: 100,
             queue_capacity_per_venue: 4096,
             duration: Duration::from_secs(duration_secs),
             idle_read_timeout: Duration::from_secs(15),
             resync_cooldown: Duration::from_millis(500),
             include_trades: true,
-        }
+        })
     }
 
     fn effective_binance_ws_url(&self) -> String {
@@ -158,10 +174,12 @@ pub struct LiveCaptureReport {
     pub binance_resnapshots_triggered: u64,
     pub binance_reconnects: u64,
     pub binance_idle_timeouts: u64,
+    pub binance_unknown_symbol_frames: u64,
     pub kraken_messages: u64,
     pub kraken_resubscribes_triggered: u64,
     pub kraken_reconnects: u64,
     pub kraken_idle_timeouts: u64,
+    pub kraken_unknown_symbol_frames: u64,
     pub last_error: Option<String>,
 }
 
@@ -172,12 +190,13 @@ struct VenueFeedStats {
     resyncs: u64,
     reconnects: u64,
     idle_timeouts: u64,
+    unknown_symbol_frames: u64,
     last_error: Option<String>,
 }
 
-/// Concurrent self-healing multi-pair collector with strict same-quote pair mapping (`BTC-USDT` ->
-/// `btcusdt` + `BTC/USDT`), idle WS read timeouts, REST snapshot retries, inline book watchdogs
-/// recovering even initial sync failures or CRC mismatches, and `venue_time_ns` extraction.
+/// Concurrent self-healing multi-pair collector with strict symbol matching (zero `unwrap_or(0)`
+/// cross-pair poisoning), multi-item Kraken batch routing, non-blocking disk writer offloading,
+/// idle WS read timeouts, REST snapshot retries, inline book watchdogs, and `venue_time_ns` capture.
 pub async fn run_live_capture(
     config: LiveCaptureConfig,
 ) -> Result<LiveCaptureReport, RecorderError> {
@@ -185,6 +204,12 @@ pub async fn run_live_capture(
         return Err(RecorderError::InvalidArgument(
             "LiveCaptureConfig requires at least one valid pair".into(),
         ));
+    }
+    if ![10u32, 25, 100, 500, 1000].contains(&config.kraken_book_depth) {
+        return Err(RecorderError::InvalidArgument(format!(
+            "kraken_book_depth '{}' must be one of [10, 25, 100, 500, 1000]",
+            config.kraken_book_depth
+        )));
     }
 
     let (ingress, handle) = start_bounded_capture_with_options(
@@ -241,10 +266,12 @@ pub async fn run_live_capture(
         binance_resnapshots_triggered: b_stats.resyncs,
         binance_reconnects: b_stats.reconnects,
         binance_idle_timeouts: b_stats.idle_timeouts,
+        binance_unknown_symbol_frames: b_stats.unknown_symbol_frames,
         kraken_messages: k_stats.messages,
         kraken_resubscribes_triggered: k_stats.resyncs,
         kraken_reconnects: k_stats.reconnects,
         kraken_idle_timeouts: k_stats.idle_timeouts,
+        kraken_unknown_symbol_frames: k_stats.unknown_symbol_frames,
         last_error,
     })
 }
@@ -276,6 +303,7 @@ async fn run_binance_worker(
         snap_in_flight.push(false);
     }
     let mut synthetic_ord = 1u64;
+    let mut scratch = AdapterScratch::new();
 
     loop {
         if *stop_rx.borrow() {
@@ -328,8 +356,10 @@ async fn run_binance_worker(
                                 }
                             }
                             attempt += 1;
-                            tokio::time::sleep(Duration::from_millis(120 * u64::from(attempt)))
-                                .await;
+                            if attempt < 3 {
+                                tokio::time::sleep(Duration::from_millis(120 * u64::from(attempt)))
+                                    .await;
+                            }
                         }
                         if snap_done_tx.send((pair_idx, res)).await.is_err() {
                             break;
@@ -361,13 +391,15 @@ async fn run_binance_worker(
                                     let _ = ingress.try_submit(frame);
                                     stats.snapshots += 1;
 
-                                    if let Ok(evts) = decode_record_events(Venue::Binance, Channel::BinanceSnapshot, &snap_bytes) {
-                                        let rec = mk_inline_rec(synthetic_ord, receipt_ns, None, Venue::Binance, Channel::BinanceSnapshot, inst);
-                                        synthetic_ord += 1;
-                                        for e in evts {
-                                            watchdogs[pair_idx].apply_event(&rec, e);
-                                        }
-                                    }
+                                    let rec = mk_inline_rec(synthetic_ord, receipt_ns, None, Venue::Binance, Channel::BinanceSnapshot, inst);
+                                    synthetic_ord += 1;
+                                    let _ = decode_record_with_scratch(
+                                        Venue::Binance,
+                                        Channel::BinanceSnapshot,
+                                        &snap_bytes,
+                                        &mut scratch,
+                                        |e| watchdogs[pair_idx].apply_borrowed_event(&rec, e),
+                                    );
                                 }
                                 Err(e) => {
                                     stats.last_error = Some(e);
@@ -394,6 +426,7 @@ async fn run_binance_worker(
                                         &snap_req_tx,
                                         &ingress,
                                         &mut synthetic_ord,
+                                        &mut scratch,
                                         &mut stats,
                                     );
                                 }
@@ -409,6 +442,7 @@ async fn run_binance_worker(
                                         &snap_req_tx,
                                         &ingress,
                                         &mut synthetic_ord,
+                                        &mut scratch,
                                         &mut stats,
                                     );
                                 }
@@ -460,6 +494,7 @@ fn process_binance_frame(
     snap_req_tx: &mpsc::Sender<usize>,
     ingress: &crate::capture::CaptureIngress,
     synthetic_ord: &mut u64,
+    scratch: &mut AdapterScratch,
     stats: &mut VenueFeedStats,
 ) {
     // Single-pass deserialize for either combined stream wrapper (`{"stream":...,"data":{...}}`)
@@ -517,9 +552,25 @@ fn process_binance_frame(
         _ => return,
     };
 
-    let pair_idx = symbol
-        .and_then(|s| sym_to_pair.get(&s.to_ascii_lowercase()).copied())
-        .unwrap_or(0);
+    let pair_idx = match symbol {
+        Some(sym) => match sym_to_pair.get(&sym.to_ascii_lowercase()).copied() {
+            Some(idx) => idx,
+            None => {
+                stats.unknown_symbol_frames += 1;
+                stats.last_error = Some(format!("unmapped Binance symbol '{sym}'"));
+                return;
+            }
+        },
+        None => {
+            if cfg.pairs.len() == 1 {
+                0
+            } else {
+                stats.unknown_symbol_frames += 1;
+                stats.last_error = Some("missing Binance symbol on multi-pair stream".into());
+                return;
+            }
+        }
+    };
     let inst = &cfg.pairs[pair_idx].instrument;
     let venue_time_ns = trade_ms.or(event_ms).map(|ms| ms.saturating_mul(1_000_000));
 
@@ -535,10 +586,7 @@ fn process_binance_frame(
     let _ = ingress.try_submit(frame);
     stats.messages += 1;
 
-    if channel == Channel::BinanceDiff
-        && let Ok(events) =
-            decode_record_events(Venue::Binance, Channel::BinanceDiff, payload_bytes)
-    {
+    if channel == Channel::BinanceDiff {
         let rec = mk_inline_rec(
             *synthetic_ord,
             receipt_ns,
@@ -548,8 +596,16 @@ fn process_binance_frame(
             inst,
         );
         *synthetic_ord += 1;
-        for e in events {
-            watchdogs[pair_idx].apply_event(&rec, e);
+        if decode_record_with_scratch(
+            Venue::Binance,
+            Channel::BinanceDiff,
+            payload_bytes,
+            scratch,
+            |e| watchdogs[pair_idx].apply_borrowed_event(&rec, e),
+        )
+        .is_err()
+        {
+            return;
         }
 
         // Recover BOTH transitions into SequenceGap/CrossedBook AND cases where initial
@@ -593,6 +649,8 @@ async fn run_kraken_worker(
     }
     let kraken_symbols: Vec<&str> = cfg.pairs.iter().map(|p| p.kraken_pair.as_str()).collect();
     let mut synthetic_ord = 1u64;
+    let mut scratch = AdapterScratch::new();
+    let mut resub_buf: Vec<usize> = Vec::with_capacity(cfg.pairs.len());
 
     loop {
         if *stop_rx.borrow() {
@@ -606,7 +664,7 @@ async fn run_kraken_worker(
                     "params": {
                         "channel": "book",
                         "symbol": kraken_symbols,
-                        "depth": 25
+                        "depth": cfg.kraken_book_depth
                     }
                 });
                 let _ = ws.send(Message::Text(sub_book.to_string().into())).await;
@@ -629,65 +687,18 @@ async fn run_kraken_worker(
                             return stats;
                         }
                         timed = tokio::time::timeout(cfg.idle_read_timeout, ws.next()) => {
-                            match timed {
+                            let frame_bytes: &[u8] = match timed {
                                 Err(_) => {
                                     stats.idle_timeouts += 1;
                                     stats.reconnects += 1;
                                     stats.last_error = Some("Kraken WS idle read timeout".into());
                                     break;
                                 }
-                                Ok(Some(Ok(Message::Text(txt)))) => {
-                                    if let Some(resub_idx) = process_kraken_frame(
-                                        txt.as_bytes(),
-                                        &cfg,
-                                        &pair_to_idx,
-                                        &mut watchdogs,
-                                        &mut last_resub,
-                                        &ingress,
-                                        &mut synthetic_ord,
-                                        &mut stats,
-                                    ) {
-                                        let sym = &cfg.pairs[resub_idx].kraken_pair;
-                                        let unsub = serde_json::json!({
-                                            "method": "unsubscribe",
-                                            "params": { "channel": "book", "symbol": [sym] }
-                                        });
-                                        let resub = serde_json::json!({
-                                            "method": "subscribe",
-                                            "params": { "channel": "book", "symbol": [sym], "depth": 25 }
-                                        });
-                                        let _ = ws.send(Message::Text(unsub.to_string().into())).await;
-                                        let _ = ws.send(Message::Text(resub.to_string().into())).await;
-                                        stats.resyncs += 1;
-                                    }
-                                }
-                                Ok(Some(Ok(Message::Binary(bin)))) => {
-                                    if let Some(resub_idx) = process_kraken_frame(
-                                        &bin,
-                                        &cfg,
-                                        &pair_to_idx,
-                                        &mut watchdogs,
-                                        &mut last_resub,
-                                        &ingress,
-                                        &mut synthetic_ord,
-                                        &mut stats,
-                                    ) {
-                                        let sym = &cfg.pairs[resub_idx].kraken_pair;
-                                        let unsub = serde_json::json!({
-                                            "method": "unsubscribe",
-                                            "params": { "channel": "book", "symbol": [sym] }
-                                        });
-                                        let resub = serde_json::json!({
-                                            "method": "subscribe",
-                                            "params": { "channel": "book", "symbol": [sym], "depth": 25 }
-                                        });
-                                        let _ = ws.send(Message::Text(unsub.to_string().into())).await;
-                                        let _ = ws.send(Message::Text(resub.to_string().into())).await;
-                                        stats.resyncs += 1;
-                                    }
-                                }
+                                Ok(Some(Ok(Message::Text(ref txt)))) => txt.as_bytes(),
+                                Ok(Some(Ok(Message::Binary(ref bin)))) => bin,
                                 Ok(Some(Ok(Message::Ping(p)))) => {
                                     let _ = ws.send(Message::Pong(p)).await;
+                                    continue;
                                 }
                                 Ok(Some(Ok(Message::Close(_)))) | Ok(None) => {
                                     stats.reconnects += 1;
@@ -698,7 +709,35 @@ async fn run_kraken_worker(
                                     stats.reconnects += 1;
                                     break;
                                 }
-                                _ => {}
+                                _ => continue,
+                            };
+
+                            resub_buf.clear();
+                            process_kraken_frame(
+                                frame_bytes,
+                                &cfg,
+                                &pair_to_idx,
+                                &mut watchdogs,
+                                &mut last_resub,
+                                &ingress,
+                                &mut synthetic_ord,
+                                &mut scratch,
+                                &mut stats,
+                                &mut resub_buf,
+                            );
+                            for &resub_idx in &resub_buf {
+                                let sym = &cfg.pairs[resub_idx].kraken_pair;
+                                let unsub = serde_json::json!({
+                                    "method": "unsubscribe",
+                                    "params": { "channel": "book", "symbol": [sym] }
+                                });
+                                let resub = serde_json::json!({
+                                    "method": "subscribe",
+                                    "params": { "channel": "book", "symbol": [sym], "depth": cfg.kraken_book_depth }
+                                });
+                                let _ = ws.send(Message::Text(unsub.to_string().into())).await;
+                                let _ = ws.send(Message::Text(resub.to_string().into())).await;
+                                stats.resyncs += 1;
                             }
                         }
                     }
@@ -730,10 +769,12 @@ fn process_kraken_frame(
     last_resub: &mut [Instant],
     ingress: &crate::capture::CaptureIngress,
     synthetic_ord: &mut u64,
+    scratch: &mut AdapterScratch,
     stats: &mut VenueFeedStats,
-) -> Option<usize> {
+    resub_out: &mut Vec<usize>,
+) {
     #[derive(Deserialize)]
-    struct PeekItem<'a> {
+    struct PeekMeta<'a> {
         symbol: Option<&'a str>,
         timestamp: Option<&'a str>,
         timestamp_ms: Option<u64>,
@@ -744,84 +785,238 @@ fn process_kraken_frame(
         #[serde(rename = "type")]
         msg_type: Option<&'a str>,
         #[serde(borrow)]
-        data: Option<Vec<PeekItem<'a>>>,
+        data: Option<Vec<&'a RawValue>>,
     }
 
     let Ok(peek) = serde_json::from_slice::<Peek<'_>>(bytes) else {
-        return None;
+        return;
     };
-    if !matches!(peek.msg_type, Some("snapshot") | Some("update")) {
-        return None;
+    let Some(msg_type) = peek.msg_type else {
+        return;
+    };
+    if msg_type != "snapshot" && msg_type != "update" {
+        return;
     }
-    let channel = match peek.channel {
-        Some("book") => Channel::KrakenBook,
-        Some("trade") => Channel::KrakenTrade,
-        _ => return None,
+    let Some(channel_name) = peek.channel else {
+        return;
     };
+    let channel = match channel_name {
+        "book" => Channel::KrakenBook,
+        "trade" => Channel::KrakenTrade,
+        _ => return,
+    };
+    let Some(raw_items) = peek.data else {
+        return;
+    };
+    if raw_items.is_empty() {
+        return;
+    }
 
-    let first_item = peek.data.as_ref().and_then(|d| d.first());
-    let pair_idx = first_item
-        .and_then(|it| it.symbol)
-        .and_then(|s| pair_to_idx.get(&s.to_ascii_uppercase()).copied())
-        .unwrap_or(0);
-    let inst = &cfg.pairs[pair_idx].instrument;
-    let venue_time_ns = first_item.and_then(|it| {
-        it.timestamp_ms
-            .map(|ms| ms.saturating_mul(1_000_000))
-            .or_else(|| it.timestamp.and_then(parse_rfc3339_ns))
-    });
+    let resolve_item = |meta: &PeekMeta<'_>, st: &mut VenueFeedStats| -> Option<usize> {
+        match meta.symbol {
+            Some(sym) => match pair_to_idx.get(&sym.to_ascii_uppercase()).copied() {
+                Some(idx) => Some(idx),
+                None => {
+                    st.unknown_symbol_frames += 1;
+                    st.last_error = Some(format!("unmapped Kraken symbol '{sym}'"));
+                    None
+                }
+            },
+            None => {
+                if cfg.pairs.len() == 1 {
+                    Some(0)
+                } else {
+                    st.unknown_symbol_frames += 1;
+                    st.last_error = Some("missing Kraken symbol on multi-pair stream".into());
+                    None
+                }
+            }
+        }
+    };
 
     let receipt_ns = now_utc_ns();
-    let frame = InboundFrame::with_receipt_ns(
-        Venue::Kraken,
-        channel,
-        inst,
-        receipt_ns,
-        venue_time_ns,
-        bytes.to_vec(),
-    );
-    let _ = ingress.try_submit(frame);
-    stats.messages += 1;
-
-    if channel == Channel::KrakenBook
-        && let Ok(events) = decode_record_events(Venue::Kraken, Channel::KrakenBook, bytes)
-    {
-        let rec = mk_inline_rec(
-            *synthetic_ord,
+    if raw_items.len() == 1 {
+        let Ok(meta) = serde_json::from_str::<PeekMeta<'_>>(raw_items[0].get()) else {
+            return;
+        };
+        let Some(pair_idx) = resolve_item(&meta, stats) else {
+            return;
+        };
+        let venue_time_ns = meta
+            .timestamp_ms
+            .map(|ms| ms.saturating_mul(1_000_000))
+            .or_else(|| meta.timestamp.and_then(parse_rfc3339_ns));
+        let inst = &cfg.pairs[pair_idx].instrument;
+        let frame = InboundFrame::with_receipt_ns(
+            Venue::Kraken,
+            channel,
+            inst,
             receipt_ns,
             venue_time_ns,
-            Venue::Kraken,
-            Channel::KrakenBook,
-            inst,
+            bytes.to_vec(),
         );
-        *synthetic_ord += 1;
-        for e in events {
-            watchdogs[pair_idx].apply_event(&rec, e);
-        }
+        let _ = ingress.try_submit(frame);
+        stats.messages += 1;
 
-        // Recover even if initial snapshot failed CRC32 or CrossedBook
-        let needs_resub = matches!(
-            watchdogs[pair_idx].kraken.validity,
-            BookValidity::Invalid { ref reason, .. } if !matches!(reason, InvalidReason::Uninitialized)
-        );
-        if needs_resub && last_resub[pair_idx].elapsed() >= cfg.resync_cooldown {
-            last_resub[pair_idx] = Instant::now();
-            return Some(pair_idx);
+        if channel == Channel::KrakenBook {
+            let rec = mk_inline_rec(
+                *synthetic_ord,
+                receipt_ns,
+                venue_time_ns,
+                Venue::Kraken,
+                Channel::KrakenBook,
+                inst,
+            );
+            *synthetic_ord += 1;
+            let _ = decode_record_with_scratch(
+                Venue::Kraken,
+                Channel::KrakenBook,
+                bytes,
+                scratch,
+                |e| watchdogs[pair_idx].apply_borrowed_event(&rec, e),
+            );
+            check_kraken_resub(pair_idx, cfg, watchdogs, last_resub, resub_out);
+        }
+        return;
+    }
+
+    // Multi-item batch: check if all items belong to the same pair or split cleanly per item so
+    // distinct symbols never cross-contaminate one pair's tape or watchdog reducer.
+    let mut same_pair: Option<usize> = None;
+    let mut mixed = false;
+    let mut first_vtime = None;
+    for (i, raw_item) in raw_items.iter().enumerate() {
+        let Ok(meta) = serde_json::from_str::<PeekMeta<'_>>(raw_item.get()) else {
+            return;
+        };
+        let Some(idx) = resolve_item(&meta, stats) else {
+            mixed = true;
+            continue;
+        };
+        if i == 0 {
+            same_pair = Some(idx);
+            first_vtime = meta
+                .timestamp_ms
+                .map(|ms| ms.saturating_mul(1_000_000))
+                .or_else(|| meta.timestamp.and_then(parse_rfc3339_ns));
+        } else if same_pair != Some(idx) {
+            mixed = true;
         }
     }
 
-    None
+    if !mixed && let Some(pair_idx) = same_pair {
+        let inst = &cfg.pairs[pair_idx].instrument;
+        let frame = InboundFrame::with_receipt_ns(
+            Venue::Kraken,
+            channel,
+            inst,
+            receipt_ns,
+            first_vtime,
+            bytes.to_vec(),
+        );
+        let _ = ingress.try_submit(frame);
+        stats.messages += 1;
+        if channel == Channel::KrakenBook {
+            let rec = mk_inline_rec(
+                *synthetic_ord,
+                receipt_ns,
+                first_vtime,
+                Venue::Kraken,
+                Channel::KrakenBook,
+                inst,
+            );
+            *synthetic_ord += 1;
+            let _ = decode_record_with_scratch(
+                Venue::Kraken,
+                Channel::KrakenBook,
+                bytes,
+                scratch,
+                |e| watchdogs[pair_idx].apply_borrowed_event(&rec, e),
+            );
+            check_kraken_resub(pair_idx, cfg, watchdogs, last_resub, resub_out);
+        }
+        return;
+    }
+
+    // Split heterogeneous batched envelope cleanly per resolved item
+    for raw_item in raw_items {
+        let Ok(meta) = serde_json::from_str::<PeekMeta<'_>>(raw_item.get()) else {
+            continue;
+        };
+        let Some(pair_idx) = resolve_item(&meta, stats) else {
+            continue;
+        };
+        let venue_time_ns = meta
+            .timestamp_ms
+            .map(|ms| ms.saturating_mul(1_000_000))
+            .or_else(|| meta.timestamp.and_then(parse_rfc3339_ns));
+        let single_bytes = format!(
+            r#"{{"channel":"{channel_name}","type":"{msg_type}","data":[{}]}}"#,
+            raw_item.get()
+        )
+        .into_bytes();
+        let inst = &cfg.pairs[pair_idx].instrument;
+        let frame = InboundFrame::with_receipt_ns(
+            Venue::Kraken,
+            channel,
+            inst,
+            receipt_ns,
+            venue_time_ns,
+            single_bytes.clone(),
+        );
+        let _ = ingress.try_submit(frame);
+        stats.messages += 1;
+        if channel == Channel::KrakenBook {
+            let rec = mk_inline_rec(
+                *synthetic_ord,
+                receipt_ns,
+                venue_time_ns,
+                Venue::Kraken,
+                Channel::KrakenBook,
+                inst,
+            );
+            *synthetic_ord += 1;
+            let _ = decode_record_with_scratch(
+                Venue::Kraken,
+                Channel::KrakenBook,
+                &single_bytes,
+                scratch,
+                |e| watchdogs[pair_idx].apply_borrowed_event(&rec, e),
+            );
+            check_kraken_resub(pair_idx, cfg, watchdogs, last_resub, resub_out);
+        }
+    }
 }
 
-fn mk_inline_rec(
+fn check_kraken_resub(
+    pair_idx: usize,
+    cfg: &LiveCaptureConfig,
+    watchdogs: &[DualVenueReducer],
+    last_resub: &mut [Instant],
+    resub_out: &mut Vec<usize>,
+) {
+    let needs_resub = matches!(
+        watchdogs[pair_idx].kraken.validity,
+        BookValidity::Invalid { ref reason, .. } if !matches!(reason, InvalidReason::Uninitialized)
+    );
+    if needs_resub
+        && last_resub[pair_idx].elapsed() >= cfg.resync_cooldown
+        && !resub_out.contains(&pair_idx)
+    {
+        last_resub[pair_idx] = Instant::now();
+        resub_out.push(pair_idx);
+    }
+}
+
+fn mk_inline_rec<'a>(
     ordinal: u64,
     receipt_ns: u64,
     venue_time_ns: Option<u64>,
     venue: Venue,
     channel: Channel,
-    instrument: &str,
-) -> TapeRecord {
-    TapeRecord {
+    instrument: &'a str,
+) -> BorrowedTapeRecord<'a> {
+    BorrowedTapeRecord {
         raw_offset: 0,
         next_offset: 0,
         session_id: 1,
@@ -830,7 +1025,7 @@ fn mk_inline_rec(
         venue_time_ns,
         venue,
         channel,
-        instrument: instrument.to_string(),
-        raw_bytes: Vec::new(),
+        instrument,
+        raw_bytes: &[],
     }
 }

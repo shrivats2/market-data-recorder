@@ -1,5 +1,6 @@
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -11,7 +12,9 @@ use market_data_recorder::bench::run_benchmark_suite;
 use market_data_recorder::capture::{InboundFrame, run_bounded_burst_with_delays};
 use market_data_recorder::checkpoint::ReplayCheckpoint;
 use market_data_recorder::error::RecorderError;
-use market_data_recorder::export::export_for_workstation;
+use market_data_recorder::export::{
+    ExportOptions, export_for_workstation, export_for_workstation_with_options,
+};
 use market_data_recorder::live::{LiveCaptureConfig, run_live_capture};
 use market_data_recorder::query::{
     AsOfTarget, DEFAULT_STALENESS_THRESHOLD_MS, build_incident_report,
@@ -139,6 +142,10 @@ struct ExportArgs {
     #[arg(long, default_value_t = DEFAULT_STALENESS_THRESHOLD_MS)]
     max_quote_age_ms: u64,
     #[arg(long)]
+    tick_size: Option<String>,
+    #[arg(long)]
+    lot_size: Option<String>,
+    #[arg(long)]
     json: bool,
 }
 
@@ -149,7 +156,7 @@ struct LiveArgs {
     tape: PathBuf,
     #[arg(long)]
     manifest: Option<PathBuf>,
-    /// Comma-separated instrument list (e.g. BTC-USDT or BTC-USDT,ETH-USDT).
+    /// Comma-separated instrument list (e.g. BTC-USDT or BTC-USDT,ETH-USDT or BTC-USDT=btcusdt:BTC/USDT).
     #[arg(long, default_value = "BTC-USDT")]
     pairs: String,
     /// Optional rolling segment threshold in bytes (wires SegmentedTapeWriter).
@@ -159,6 +166,9 @@ struct LiveArgs {
     duration_secs: u64,
     #[arg(long, default_value_t = 15)]
     idle_timeout_secs: u64,
+    /// Kraken WS v2 book channel depth (valid: 10, 25, 100, 500, 1000).
+    #[arg(long, default_value_t = 100)]
+    kraken_depth: u32,
     #[arg(long, default_value_t = 4096)]
     queue_capacity: usize,
     #[arg(long)]
@@ -245,9 +255,7 @@ async fn run(cli: Cli) -> Result<(), RecorderError> {
     match cli.command {
         Commands::Verify(args) => {
             let mut stream = UnifiedTapeStream::open(&args.tape, 0)?;
-            for item in &mut stream {
-                let _ = item?;
-            }
+            stream.for_each_borrowed(|_, _| Ok(ControlFlow::Continue(())))?;
             let s = stream.finish_stats();
             let ratio = if s.stored_payload_bytes > 0 {
                 s.raw_payload_bytes as f64 / s.stored_payload_bytes as f64
@@ -429,12 +437,16 @@ async fn run(cli: Cli) -> Result<(), RecorderError> {
             }
         }
         Commands::ExportWorkstation(args) => {
-            let summary = export_for_workstation(
+            let summary = export_for_workstation_with_options(
                 &args.tape,
                 &args.out_dir,
                 &args.dataset_id,
                 &args.instrument,
                 args.max_quote_age_ms,
+                ExportOptions {
+                    tick_size: args.tick_size.as_deref(),
+                    lot_size: args.lot_size.as_deref(),
+                },
             )?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&summary)?);
@@ -466,9 +478,10 @@ async fn run(cli: Cli) -> Result<(), RecorderError> {
                 args.max_segment_bytes,
                 pair_list,
                 args.duration_secs,
-            );
+            )?;
             cfg.queue_capacity_per_venue = args.queue_capacity;
             cfg.idle_read_timeout = Duration::from_secs(args.idle_timeout_secs.max(1));
+            cfg.kraken_book_depth = args.kraken_depth;
 
             let report = run_live_capture(cfg).await?;
             if args.json {
@@ -482,21 +495,23 @@ async fn run(cli: Cli) -> Result<(), RecorderError> {
                     report.stats.final_durable_offset
                 );
                 println!(
-                    "  Binance: messages={} snapshots={} resnapshots={} reconnects={} idle_timeouts={} dropped={}",
+                    "  Binance: messages={} snapshots={} resnapshots={} reconnects={} idle_timeouts={} dropped={} unknown_sym={}",
                     report.binance_messages,
                     report.binance_snapshots,
                     report.binance_resnapshots_triggered,
                     report.binance_reconnects,
                     report.binance_idle_timeouts,
-                    report.stats.binance_dropped_frames
+                    report.stats.binance_dropped_frames,
+                    report.binance_unknown_symbol_frames
                 );
                 println!(
-                    "  Kraken : messages={} resubscribes={} reconnects={} idle_timeouts={} dropped={}",
+                    "  Kraken : messages={} resubscribes={} reconnects={} idle_timeouts={} dropped={} unknown_sym={}",
                     report.kraken_messages,
                     report.kraken_resubscribes_triggered,
                     report.kraken_reconnects,
                     report.kraken_idle_timeouts,
-                    report.stats.kraken_dropped_frames
+                    report.stats.kraken_dropped_frames,
+                    report.kraken_unknown_symbol_frames
                 );
                 if let Some(err) = report.last_error {
                     println!("  Note / last transport error: {err}");
@@ -533,6 +548,7 @@ async fn run(cli: Cli) -> Result<(), RecorderError> {
                     &report.full_parse_to_publish,
                     &report.heavy_50level_on_1000deep,
                     &report.zero_alloc_tape_append,
+                    &report.durable_group_commit_256,
                     &report.streaming_lz4_tape_replay,
                 ] {
                     println!(

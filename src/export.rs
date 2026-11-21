@@ -1,10 +1,11 @@
 use std::io::{BufWriter, Write};
+use std::ops::ControlFlow;
 use std::path::Path;
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::adapter::{VenueEvent, decode_record_events};
+use crate::adapter::{AdapterScratch, BorrowedVenueEvent, decode_record_with_scratch};
 use crate::error::RecorderError;
 use crate::reducer::{DualVenueReducer, OrderBook};
 use crate::tape::UnifiedTapeStream;
@@ -158,14 +159,57 @@ fn compute_workstation_digest_from_files(dir: &Path) -> Result<String, RecorderE
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-/// Streams a raw tape in O(1) memory and exports valid quotes, L2 snapshots, and public trades
-/// matching Project A's execution-workstation JSONL + SHA-256 contract.
+#[derive(Debug, Clone, Default)]
+pub struct ExportOptions<'a> {
+    pub tick_size: Option<&'a str>,
+    pub lot_size: Option<&'a str>,
+}
+
+fn split_base_quote(instrument: &str) -> (&str, &str) {
+    if let Some((b, q)) = instrument
+        .split_once('-')
+        .or_else(|| instrument.split_once('/'))
+    {
+        return (b, q);
+    }
+    for quote in [
+        "FDUSD", "USDT", "USDC", "TUSD", "BUSD", "USD", "EUR", "BTC", "ETH",
+    ] {
+        if let Some(base) = instrument.strip_suffix(quote)
+            && !base.is_empty()
+        {
+            return (base, quote);
+        }
+    }
+    (instrument, "UNKNOWN")
+}
+
+/// Streams a raw tape in O(1) memory with zero-alloc decode and exports valid quotes,
+/// L2 snapshots, and public trades matching Project A's execution-workstation JSONL + SHA-256 contract.
 pub fn export_for_workstation(
     tape_path: impl AsRef<Path>,
     output_dir: impl AsRef<Path>,
     dataset_id: &str,
     instrument: &str,
     max_quote_age_ms: u64,
+) -> Result<ExportSummary, RecorderError> {
+    export_for_workstation_with_options(
+        tape_path,
+        output_dir,
+        dataset_id,
+        instrument,
+        max_quote_age_ms,
+        ExportOptions::default(),
+    )
+}
+
+pub fn export_for_workstation_with_options(
+    tape_path: impl AsRef<Path>,
+    output_dir: impl AsRef<Path>,
+    dataset_id: &str,
+    instrument: &str,
+    max_quote_age_ms: u64,
+    options: ExportOptions<'_>,
 ) -> Result<ExportSummary, RecorderError> {
     let out = output_dir.as_ref();
     std::fs::create_dir_all(out)?;
@@ -177,59 +221,77 @@ pub fn export_for_workstation(
     let mut l2_writer = BufWriter::new(std::fs::File::create(out.join("l2_snapshots.jsonl"))?);
 
     let mut stream = UnifiedTapeStream::open(tape_path, 0)?;
+    let mut scratch = AdapterScratch::new();
     let mut reducer = DualVenueReducer::new(instrument);
 
     let mut q_idx = 0usize;
     let mut t_idx = 0usize;
     let mut l2_idx = 0usize;
 
-    for item in &mut stream {
-        let rec = item?;
+    stream.for_each_borrowed(|rec, _seg| {
         if rec.instrument != instrument {
-            continue;
+            return Ok(ControlFlow::Continue(()));
         }
-        let events = decode_record_events(rec.venue, rec.channel, &rec.raw_bytes)?;
 
         let receipt_ms = rec.receipt_ns / 1_000_000;
         let event_ms = rec.venue_time_ns.map_or(receipt_ms, |ns| ns / 1_000_000);
 
         let mut handled_book_update = false;
-        for event in events {
-            if let VenueEvent::MarketTrade {
-                trade_id,
-                price,
-                qty,
-                aggressor_sell,
-                event_time_ms,
-            } = &event
-            {
-                t_idx += 1;
-                let tr = WorkstationMarketTrade {
-                    trade_id: trade_id.clone(),
-                    venue: export_venue_name(rec.venue),
-                    instrument: instrument.to_string(),
-                    price: price.format_canonical(),
-                    quantity: qty.format_canonical(),
-                    aggressor_side: if *aggressor_sell { "SELL" } else { "BUY" },
-                    event_time_ms: if *event_time_ms > 0 {
-                        *event_time_ms
-                    } else {
-                        event_ms
-                    },
-                    receipt_time_ms: receipt_ms,
-                    ingestion_seq: rec.capture_ordinal,
-                };
-                serde_json::to_writer(&mut trades_writer, &tr)?;
-                trades_writer.write_all(b"\n")?;
-                reducer.apply_event(&rec, event);
-            } else {
-                handled_book_update = true;
-                reducer.apply_event(&rec, event);
-            }
+        let mut io_err: Option<RecorderError> = None;
+
+        decode_record_with_scratch(
+            rec.venue,
+            rec.channel,
+            rec.raw_bytes,
+            &mut scratch,
+            |event| {
+                if io_err.is_some() {
+                    return;
+                }
+                if let BorrowedVenueEvent::MarketTrade {
+                    trade_id,
+                    price,
+                    qty,
+                    aggressor_sell,
+                    event_time_ms,
+                } = event
+                {
+                    t_idx += 1;
+                    let tr = WorkstationMarketTrade {
+                        trade_id: trade_id.to_string(),
+                        venue: export_venue_name(rec.venue),
+                        instrument: instrument.to_string(),
+                        price: price.format_canonical(),
+                        quantity: qty.format_canonical(),
+                        aggressor_side: if aggressor_sell { "SELL" } else { "BUY" },
+                        event_time_ms: if event_time_ms > 0 {
+                            event_time_ms
+                        } else {
+                            event_ms
+                        },
+                        receipt_time_ms: receipt_ms,
+                        ingestion_seq: rec.capture_ordinal,
+                    };
+                    if let Err(e) = serde_json::to_writer(&mut trades_writer, &tr)
+                        .map_err(RecorderError::from)
+                        .and_then(|()| trades_writer.write_all(b"\n").map_err(RecorderError::from))
+                    {
+                        io_err = Some(e);
+                        return;
+                    }
+                    reducer.apply_borrowed_event(&rec, event);
+                } else {
+                    handled_book_update = true;
+                    reducer.apply_borrowed_event(&rec, event);
+                }
+            },
+        )?;
+        if let Some(e) = io_err {
+            return Err(e);
         }
 
         if !handled_book_update {
-            continue;
+            return Ok(ControlFlow::Continue(()));
         }
 
         let (book, valid, updated_ord) = match rec.venue {
@@ -246,7 +308,7 @@ pub fn export_for_workstation(
         };
 
         if !valid || !updated_ord {
-            continue;
+            return Ok(ControlFlow::Continue(()));
         }
 
         let top = book.top_of_book();
@@ -284,7 +346,8 @@ pub fn export_for_workstation(
             serde_json::to_writer(&mut l2_writer, &snap)?;
             l2_writer.write_all(b"\n")?;
         }
-    }
+        Ok(ControlFlow::Continue(()))
+    })?;
 
     quotes_writer.flush()?;
     trades_writer.flush()?;
@@ -292,7 +355,7 @@ pub fn export_for_workstation(
     let stream_stats = stream.finish_stats();
 
     let digest_value = compute_workstation_digest_from_files(out)?;
-    let (base_asset, quote_currency) = instrument.split_once('-').unwrap_or((instrument, "USD"));
+    let (base_asset, quote_currency) = split_base_quote(instrument);
 
     let manifest = ExportManifest {
         schema_version: "1.0",
@@ -310,8 +373,8 @@ pub fn export_for_workstation(
             quote_currency,
             units: "BASE_UNITS",
             multiplier: "1",
-            tick_size: "0.01",
-            lot_size: "0.0001",
+            tick_size: options.tick_size.unwrap_or("0.00000001"),
+            lot_size: options.lot_size.unwrap_or("0.00000001"),
         },
         timestamp_precision: "MILLISECOND",
         clock_basis: "LOCAL_RECEIPT_UTC_MS",
