@@ -2,39 +2,35 @@
 
 ## 1. System Purpose & Trust Boundaries
 
-`market-data-recorder` is a deterministic raw market-data recorder, streaming rolling-segment binary tape store (`MDRTAPE1` v2 + LZ4 + sparse `.idx`), zero-allocation fixed-point order-book reducer (Binance Spot + Kraken Spot), self-healing multi-pair WebSocket/REST collector, crash/checkpoint recovery engine, and `as-of` cross-venue audit CLI written in Rust.
+`market-data-recorder` is a deterministic raw market-data recorder, streaming rolling-segment binary tape store (`MDRTAPE1` v3 + LZ4 + sparse `.idx`, backward-compatible with v1/v2), zero-allocation streaming JSON decoder & stack-token order-book reducer (Binance Spot + Kraken Spot), dedicated non-Tokio OS persistence writer, self-healing multi-pair WebSocket/REST collector, crash/checkpoint recovery engine, and `as-of` cross-venue audit CLI written in Rust.
 
 Core design boundaries:
 - **Zero-allocation stack book levels (`src/types.rs`)**: Prices and quantities parse into `FixedPoint(i64)` (`10^8` scale) via register-based byte accumulation without intermediate `format!` strings. `BookLevel` derives `Copy` using a stack-resident 32-byte ASCII `CompactToken` (`hash_kraken_token`), eliminating heap `String` allocations on order-book updates and Kraken CRC32 checks.
-- **Borrowed JSON token extraction & multi-item batching (`src/adapter.rs`)**: Exchange JSON frames decode via `serde_json::value::RawValue` slices directly from the frame buffer. `decode_record_events` iterates every item in batched Kraken `data[]` payloads and parses UTC RFC3339 strings (`parse_rfc3339_ns`) alongside millisecond integer timestamps.
+- **Zero-allocation `DeserializeSeed` JSON decoding & batched Kraken routing (`src/adapter.rs`)**: Hot-path JSON decoding uses custom `DeserializeSeed` visitors streaming Binance `[p, q]` arrays and Kraken `{price, qty}` arrays directly into reusable `AdapterScratch` (`bids`/`asks`/`trade_id_buf`) buffers (`decode_record_with_scratch`), avoiding per-message `Vec`/`String` allocations while preserving per-item `symbol` routing.
 - **Crossed single-venue BBO rejection & bounded depth (`src/reducer.rs`)**: Every Binance or Kraken book mutation enforces `best_bid < best_ask` (flagging any crossed single-venue top-of-book with `InvalidReason::CrossedBook`) and trims outer ticks beyond `MAX_BOOK_LEVELS_PER_SIDE = 4096` to bound memory on multi-day sessions.
 - **Explicit non-claim on passive fills (`PASSIVE_QUEUE_NON_CLAIM`)**: Aggregated L2 price-level books track total visible size at each price level only; passive queue position and fill probability for resting orders cannot be claimed from tape replay alone.
 
-## 2. Streaming Rolling-Segment Raw Tape & Periodic Group Flush (`src/tape.rs`, `src/capture.rs`)
+## 2. Streaming Rolling-Segment Raw Tape & Dedicated OS Disk Thread (`src/tape.rs`, `src/capture.rs`)
 
-### Binary Layout (`MDRTAPE1`, Format v1 & v2)
+### Binary Layout (`MDRTAPE1`, Format v1, v2 & v3)
 
 | Region | Offset / Size | Contents |
 |---|---|---|
-| File Header | `0..32` (`TAPE_HEADER_LEN = 32`) | Magic `b"MDRTAPE1"` (8B), `format_version: u16` LE (`1` raw, `2` LZ4-capable), reserved (2B), `created_utc_ns: u64` LE, trailing reserve (12B) |
-| Record Frame | Variable | `body_len: u32` LE + `body` (`55B` v1 / `56B` v2 + payload) + `crc32: u32` LE |
-| Sparse Sidecar Index | `.idx` (`24B` / entry) | `(capture_ordinal: u64 LE, receipt_ns: u64 LE, raw_offset: u64 LE)` written every `INDEX_STRIDE = 1024` records |
+| File Header | `0..32` (`TAPE_HEADER_LEN = 32`) | Magic `b"MDRTAPE1"` (8B), `format_version: u16` LE (`1` raw, `2` 16B-symbol LZ4, `3` variable `<=64B` symbol LZ4), reserved (2B), `created_utc_ns: u64` LE, trailing reserve (12B) |
+| Record Frame | Variable | `body_len: u32` LE + `body` (`55B` v1 / `56B` v2 / `41B+inst_len` v3 + payload) + `crc32: u32` LE |
+| Sparse Sidecar Index | `.idx` (`24B` / entry) | `(capture_ordinal: u64 LE, prior_high_water_receipt_ns: u64 LE, raw_offset: u64 LE)` written on writer start and every `INDEX_STRIDE = 64` aligned ordinals |
 
-- **Zero-allocation hot-path write (`TapeWriter::append_fast`)**: Reuses internal `body_scratch` and `lz4_scratch` buffers (`lz4_flex::block::compress_into`) and returns `Copy` `AppendedMeta` without cloning payloads or allocating per-frame `Vec`s.
-- **Rolling segments, single-run `session_id`, & multi-segment checkpoints (`TapeSink` + `UnifiedTapeStream`)**: When `--max-segment-bytes` is configured, `TapeSink::Segmented` rolls `segment_000001.tape`, `segment_000002.tape`, ... under `segments_manifest.json` while passing `session_override` so `session_id` remains constant for the entire run rather than bumping on file rolls. `ReplayCheckpoint` records `segment_name: Option<String>` alongside `raw_offset`, allowing `UnifiedTapeStream::open_at` to resume deterministically mid-directory without scanning prior segments.
-- **Runtime `.idx` binary-search seek (`locate_sparse_index_entry` & `scan_raw_from_index`)**: `locate_sparse_index_entry` runs `partition_point` binary search across `.idx` entries (by `capture_ordinal` or `receipt_ns`) so CLI `scan-raw` and indexed queries jump directly to the preceding checkpoint offset without linear full-tape scans.
-- **Periodic group-commit flushing (`src/capture.rs`)**: Bounded ingestion flushes OS write buffers, `.idx` sidecars, and `manifest.json` (`durable_offset`) every `256` frames or `500 ms` (whichever fires first), ensuring unclean mid-run crashes preserve bounded tail windows and valid `O(tail)` restart seekability (`is_full_file_hash` tracks whether `sha256_prefix` reflects genesis-to-EOF vs tail-only scan).
+- **Zero-allocation hot-path write & read (`TapeWriter::append_fast`, `TapeStream::read_next_borrowed`, `UnifiedTapeStream::for_each_borrowed`)**: Writers reuse `body_scratch`/`lz4_scratch`; streaming verification and replay decompress LZ4 payloads directly into `decomp_scratch` (`lz4_flex::block::decompress_into` with `MAX_RECORD_RAW_BYTES` bounds checks), keeping disk replay and `verify` heap-allocation-free per record.
+- **Crash-safe rolling segments, single-run `session_id`, & multi-segment checkpoints (`TapeSink` + `UnifiedTapeStream`)**: When rolling past `--max-segment-bytes`, `SegmentedTapeWriter::append_fast` flushes the active file, carries `RollCarry` state (`session_id`, `next_ordinal`, `total_records`, `high_water_receipt_ns`), creates & `sync_all()`s `segment_{n+1}.tape` **before** atomically switching `manifest.active_segment`, preventing double-counting on mid-roll crashes. `ReplayCheckpoint` records `segment_name` + `raw_offset` (paired cleanly with `stats.last_segment_name` even when `records_replayed == 0`).
+- **True `O(log S + log K)` direct file-seek `.idx` binary search (`locate_sparse_index_entry`)**: Probing only `read_idx_entry_at(..., 0)` across segments (`O(log S)`) and bisecting 24-byte slices directly on disk inside the chosen `.idx` file (`O(log K)`), using monotonic `prior_high_water_receipt_ns` so `ReceiptNs` seeks never miss out-of-order cross-venue frames.
+- **Dedicated non-Tokio OS writer thread (`src/capture.rs`)**: `CaptureIngress::try_submit` enqueues into separate per-venue bounded in-memory `VecDeque`s guarded by a short `Mutex` + `Condvar` (never waiting on disk). All `sync_data()` (`fsync`) calls and atomic manifest renames execute on the dedicated `mdr-tape-writer` OS thread so Tokio async workers are never stalled.
 
-## 3. Isolated Per-Venue Queues & Self-Healing Multi-Pair Collector (`src/capture.rs`, `src/live.rs`)
+## 3. Strict Symbol Routing & Self-Healing Multi-Pair Collector (`src/live.rs`)
 
-- **Separate per-venue bounded channels**: `CaptureIngress::try_submit` routes Binance and Kraken frames into independent bounded `tokio::sync::mpsc::channel` queues multiplexed via `tokio::select!`. Overflow on Binance emits `Channel::IngestionLoss` tagged `Venue::Binance` and invalidates ONLY Binance while healthy Kraken updates continue uninterrupted.
-- **Self-healing live collector (`src/live.rs`)**:
-  - Preserves exact quote currency across venues (`LivePair::parse_spec` maps `BTC-USDT` -> Binance `btcusdt` + Kraken `BTC/USDT` without silent `USDT` -> `USD` conflation, while supporting explicit `INST=binance:kraken` overrides) and decodes Binance combined/direct frames in a single pass via `CombinedOrDirect` + `RawValue`.
-  - Enforces WebSocket idle read timeouts (`idle_read_timeout`) and exponential-backoff reconnects.
-  - Runs REST `/api/v3/depth` retry loops on transient HTTP errors plus edge- and state-driven `DualVenueReducer` watchdogs with a `500 ms` `resync_cooldown` (`snap_in_flight` guarded): both initial uninitialized errors and repeated `SequenceGap`/`CrossedBook`/`ChecksumMismatch` failures trigger automatic Binance REST re-snapshots or Kraken WS `unsubscribe` + `subscribe` recovery cleanly.
-  - Populates ingress `venue_time_ns` from Binance (`E`/`T`) and Kraken (`timestamp` RFC3339 / `timestamp_ms`) payloads cleanly.
+- **Fail-fast config & strict symbol attribution**: `LiveCaptureConfig::public_pairs` returns `Result<Self, RecorderError>` (failing fast on malformed specs). Both Binance (`CombinedOrDirect` + `RawValue`) and Kraken (`process_kraken_frame`) reject unmapped symbols (`unknown_symbol_frames` telemetry — never falling back to `unwrap_or(0)`) and automatically split heterogeneous multi-symbol Kraken `data[]` batches cleanly into per-instrument frames.
+- **Self-healing watchdogs**: Configurable Kraken depth (`--kraken-depth 100` default; validated against `[10, 25, 100, 500, 1000]`), WS idle timeouts, REST `/api/v3/depth` retries, and `500 ms` `resync_cooldown` watchdogs recovering initial or repeated `Uninitialized`/`SequenceGap`/`CrossedBook`/`ChecksumMismatch` states cleanly.
 
-## 4. Oracle Cross-Checks & Mutation Verification (`src/oracle.rs`)
+## 4. Oracle Cross-Checks & Regression Verification (`src/oracle.rs`)
 
-- Independent `SlowReferenceOracle` mirrors exact Binance bridging/gap rules, Kraken CRC32 verification, and `CrossedBook` checks using sorted `Vec` scans across 60 seeded deterministic updates (`levels_match` and `canonical_books_digest` parity).
-- Intentional mutation verification + mock WS/HTTP watchdog + 18 unit/integration tests guard against regressions cleanly in CI.
+- Independent `SlowReferenceOracle` mirrors exact Binance bridging/gap rules, Kraken CRC32 verification, and `CrossedBook` checks across 60 seeded deterministic updates (`levels_match` and `canonical_books_digest` parity).
+- 23 unit/integration/benchmark/local-mock WS+HTTP regression tests guard v2/v3 compatibility, crash/roll manifest recovery, out-of-order `.idx` seeks, empty-instrument checkpoints, mixed Kraken batches, unknown-symbol drops, and watchdog self-healing in CI.

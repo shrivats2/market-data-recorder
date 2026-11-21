@@ -6,13 +6,13 @@
     "rustc_version": "rustc 1.89.0 (29483883e 2025-08-04)",
     "build_profile": "release (--release)",
     "crate_version": "0.1.0",
-    "timestamp_utc_ns": 1796077931762156600
+    "timestamp_utc_ns": 1796117031838319900
   },
-  "fixture_sha256_prefix": "07feacee4da7ff03",
-  "workload_mix": "50% Binance diff + 50% Kraken update (2-level light AND 50-level on 1000-deep heavy stress)",
-  "peak_rss_bytes": 19296256,
-  "peak_rss_mib": 18.40234375,
-  "lz4_tape_compression_ratio": 1.2084384335264595,
+  "fixture_sha256_prefix": "dc490ca90efca7bc",
+  "workload_mix": "50% Binance diff (64-tick spread + 0-qty deletes) + 50% Kraken update + 50-lvl 1000-deep w/ deletes + durable fsync@256",
+  "peak_rss_bytes": 19312640,
+  "peak_rss_mib": 18.41796875,
+  "lz4_tape_compression_ratio": 1.2131392598847368,
   "full_parse_to_publish": {
     "phase_name": "full_parse_to_publish",
     "description": "Decode RawValue JSON payload + FixedPoint parse + DualVenueReducer BTreeMap update + Kraken CRC32 + TopOfBook publish",
@@ -20,19 +20,19 @@
     "warmup_runs": 2,
     "events_per_run": 10000,
     "total_measured_events": 70000,
-    "total_elapsed_ms": 94.2868,
-    "throughput_events_per_sec": 742415.6933950457,
+    "total_elapsed_ms": 103.6988,
+    "throughput_events_per_sec": 675031.919366473,
     "latency": {
       "unit": "ns_per_event",
       "sample_count": 1099,
       "sample_batch_size": 64,
-      "min_ns_per_event": 1278,
-      "p50_ns_per_event": 1328,
-      "p95_ns_per_event": 1415,
-      "p99_ns_per_event": 1814,
-      "max_ns_per_event": 2243
+      "min_ns_per_event": 1234,
+      "p50_ns_per_event": 1357,
+      "p95_ns_per_event": 2210,
+      "p99_ns_per_event": 2903,
+      "max_ns_per_event": 13365
     },
-    "final_book_digest": "5b96e10f27adc46b83546c91c9bd02a86a9c87633f73f25f578730eb446cb80f"
+    "final_book_digest": "e9a1c11d60ec99f6ffcb858d5c633c041547eca2ecefca6713d176ad7238e99d"
   },
   "in_memory_book_mutation": {
     "phase_name": "in_memory_book_mutation",
@@ -41,19 +41,19 @@
     "warmup_runs": 2,
     "events_per_run": 10000,
     "total_measured_events": 70000,
-    "total_elapsed_ms": 31.5146,
-    "throughput_events_per_sec": 2221192.7170263943,
+    "total_elapsed_ms": 35.7093,
+    "throughput_events_per_sec": 1960273.6542021267,
     "latency": {
       "unit": "ns_per_event",
       "sample_count": 1099,
       "sample_batch_size": 64,
-      "min_ns_per_event": 406,
-      "p50_ns_per_event": 440,
-      "p95_ns_per_event": 523,
-      "p99_ns_per_event": 626,
-      "max_ns_per_event": 1282
+      "min_ns_per_event": 443,
+      "p50_ns_per_event": 493,
+      "p95_ns_per_event": 603,
+      "p99_ns_per_event": 745,
+      "max_ns_per_event": 1823
     },
-    "final_book_digest": "5b96e10f27adc46b83546c91c9bd02a86a9c87633f73f25f578730eb446cb80f"
+    "final_book_digest": "e9a1c11d60ec99f6ffcb858d5c633c041547eca2ecefca6713d176ad7238e99d"
   },
   "heavy_50level_on_1000deep": {
     "phase_name": "heavy_50level_on_1000deep",
@@ -62,60 +62,81 @@
     "warmup_runs": 1,
     "events_per_run": 1000,
     "total_measured_events": 5000,
-    "total_elapsed_ms": 9.2549,
-    "throughput_events_per_sec": 540254.3517488034,
+    "total_elapsed_ms": 23.2729,
+    "throughput_events_per_sec": 214842.1554683774,
     "latency": {
       "unit": "ns_per_event",
       "sample_count": 315,
       "sample_batch_size": 16,
-      "min_ns_per_event": 1662,
-      "p50_ns_per_event": 1775,
-      "p95_ns_per_event": 2281,
-      "p99_ns_per_event": 2718,
-      "max_ns_per_event": 4812
+      "min_ns_per_event": 3575,
+      "p50_ns_per_event": 4281,
+      "p95_ns_per_event": 6931,
+      "p99_ns_per_event": 7756,
+      "max_ns_per_event": 10250
     },
-    "final_book_digest": "0ffeb30b"
+    "final_book_digest": "5af2cc08"
   },
   "zero_alloc_tape_append": {
     "phase_name": "zero_alloc_tape_append",
-    "description": "Scratch-reusing LZ4 v2 append_fast + CRC32 + sparse .idx + flush per run",
+    "description": "Scratch-reusing LZ4 v3 append_fast + CRC32 + sparse .idx + final run flush",
     "runs": 7,
     "warmup_runs": 1,
     "events_per_run": 10000,
     "total_measured_events": 70000,
-    "total_elapsed_ms": 75.7857,
-    "throughput_events_per_sec": 923657.1015376252,
+    "total_elapsed_ms": 76.3961,
+    "throughput_events_per_sec": 916277.1398016391,
     "latency": {
       "unit": "ns_per_event",
-      "sample_count": 7,
-      "sample_batch_size": 10000,
-      "min_ns_per_event": 826,
-      "p50_ns_per_event": 975,
-      "p95_ns_per_event": 1171,
-      "p99_ns_per_event": 1171,
-      "max_ns_per_event": 1893
+      "sample_count": 1099,
+      "sample_batch_size": 64,
+      "min_ns_per_event": 364,
+      "p50_ns_per_event": 473,
+      "p95_ns_per_event": 1218,
+      "p99_ns_per_event": 5510,
+      "max_ns_per_event": 10598
     },
-    "final_book_digest": "5b96e10f27adc46b83546c91c9bd02a86a9c87633f73f25f578730eb446cb80f"
+    "final_book_digest": "e9a1c11d60ec99f6ffcb858d5c633c041547eca2ecefca6713d176ad7238e99d"
+  },
+  "durable_group_commit_256": {
+    "phase_name": "durable_group_commit_256",
+    "description": "End-to-end append_fast + OS sync_data() fsync & atomic manifest rename every 256 frames",
+    "runs": 3,
+    "warmup_runs": 1,
+    "events_per_run": 2048,
+    "total_measured_events": 6144,
+    "total_elapsed_ms": 68.0951,
+    "throughput_events_per_sec": 90226.75640391158,
+    "latency": {
+      "unit": "ns_per_event",
+      "sample_count": 96,
+      "sample_batch_size": 64,
+      "min_ns_per_event": 409,
+      "p50_ns_per_event": 782,
+      "p95_ns_per_event": 45784,
+      "p99_ns_per_event": 48868,
+      "max_ns_per_event": 55659
+    },
+    "final_book_digest": "e9a1c11d60ec99f6ffcb858d5c633c041547eca2ecefca6713d176ad7238e99d"
   },
   "streaming_lz4_tape_replay": {
     "phase_name": "streaming_lz4_tape_replay",
-    "description": "O(1) TapeStream LZ4 v2 file read + CRC32 verify + RawValue decode + DualVenueReducer replay",
+    "description": "Zero-alloc TapeStream read_next_borrowed + CRC32 + LZ4 + DeserializeSeed decode + book reduce",
     "runs": 7,
     "warmup_runs": 2,
     "events_per_run": 10000,
     "total_measured_events": 70000,
-    "total_elapsed_ms": 116.0327,
-    "throughput_events_per_sec": 603278.2138138645,
+    "total_elapsed_ms": 132.1371,
+    "throughput_events_per_sec": 529752.8097710635,
     "latency": {
       "unit": "ns_per_event",
-      "sample_count": 7,
-      "sample_batch_size": 10000,
-      "min_ns_per_event": 1632,
-      "p50_ns_per_event": 1644,
-      "p95_ns_per_event": 1684,
-      "p99_ns_per_event": 1684,
-      "max_ns_per_event": 1709
+      "sample_count": 1092,
+      "sample_batch_size": 64,
+      "min_ns_per_event": 1581,
+      "p50_ns_per_event": 1712,
+      "p95_ns_per_event": 2942,
+      "p99_ns_per_event": 3559,
+      "max_ns_per_event": 8339
     },
-    "final_book_digest": "5b96e10f27adc46b83546c91c9bd02a86a9c87633f73f25f578730eb446cb80f"
+    "final_book_digest": "e9a1c11d60ec99f6ffcb858d5c633c041547eca2ecefca6713d176ad7238e99d"
   }
 }

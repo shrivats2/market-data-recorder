@@ -8,7 +8,7 @@ Reproduced via:
 cargo run --locked --release -- demo --out-dir target/demo-artifacts --json
 ```
 
-- **Tape Format**: `MDRTAPE1` v2 (LZ4-capable), `8` durable records after recovering **11 truncated tail bytes** via `O(1)` tail-seek recovery across restart (`used_fast_tail_recovery = true`, Sessions `[1, 2]`)
+- **Tape Format**: `MDRTAPE1` v3 (LZ4-capable, variable `<=64B` instrument symbols), `8` durable records after recovering **11 truncated tail bytes** via `O(1)` tail-seek recovery across restart (`used_fast_tail_recovery = true`, Sessions `[1, 2]`)
 - **Final Canonical Hash (Full Streaming Replay == Checkpoint v1 Resume)**: `79f68e188b57fc3339871a7f185ef440570c6da43a572bdc329a441da6dbb9b5`
 - **Additional verified safety gates**: `crossed_book_rejected = true` (single-venue `best_bid >= best_ask` rejected), `rolling segment stream verified = 8 records`, `per-venue queue isolation = drained_lost=0 | binance_lost=20 | kraken_lost=0`, and Project A export `3 quotes, 1 trades`.
 
@@ -20,23 +20,25 @@ cargo run --locked --release -- demo --out-dir target/demo-artifacts --json
 
 ---
 
-## 2. Verified Same-Quote Live Multi-Pair Rolling-Segment Capture (`BTC-USDT` & `ETH-USDT`)
+## 2. Verified Same-Quote Live Multi-Pair v3 Rolling Capture (`BTC-USDT` & `ETH-USDT`)
 
-Executed against live public Binance Spot combined streams (`btcusdt`/`ethusdt` `@depth@100ms` + `@trade` + REST `/api/v3/depth?limit=1000`) and Kraken WebSocket v2 exact-quote pairs (`BTC/USDT`, `ETH/USDT`):
+Executed against live public Binance Spot combined streams (`btcusdt`/`ethusdt` `@depth@100ms` + `@trade` + REST `/api/v3/depth?limit=1000`) and Kraken WebSocket v2 exact-quote pairs (`BTC/USDT`, `ETH/USDT`) at `depth=100`:
 
 ```bash
-cargo run --locked --release -- live --pairs BTC-USDT,ETH-USDT --max-segment-bytes 32768 --duration-secs 4 --tape target/demo-artifacts/live_usdt_fix --json
-cargo run --locked --release -- replay --tape target/demo-artifacts/live_usdt_fix --instrument BTC-USDT
-cargo run --locked --release -- scan-raw --tape target/demo-artifacts/live_usdt_fix --ordinal 50 --limit 3
+cargo run --locked --release -- live --pairs BTC-USDT,ETH-USDT --max-segment-bytes 32768 --kraken-depth 100 --duration-secs 4 --tape target/demo-artifacts/live_v3_audit
+cargo run --locked --release -- verify --tape target/demo-artifacts/live_v3_audit
+cargo run --locked --release -- replay --tape target/demo-artifacts/live_v3_audit --instrument BTC-USDT
+cargo run --locked --release -- scan-raw --tape target/demo-artifacts/live_v3_audit --ordinal 65 --limit 3
 ```
 
 | Metric | Observed Value |
 |---|---|
 | Pair Symbols Preserved | `BTC-USDT[binance:btcusdt,kraken:BTC/USDT]`, `ETH-USDT[binance:ethusdt,kraken:ETH/USDT]` |
-| Session & Durability | `session_id = 1`, `submitted_frames = 197`, `persisted_frames = 197`, `dropped_frames = 0`, `periodic_flushes = 6`, `final_durable_offset = 15886`, `last_error = null` |
-| Venue Messages & Watchdog Self-Heal | `binance_messages = 63`, `binance_snapshots = 3`, **`binance_resnapshots_triggered = 1`**, `kraken_messages = 131` |
-| `replay --instrument BTC-USDT` | `records = 48`, `last_ordinal = 196`, Binance `usable=true (Valid)` & Kraken `usable=true (Valid)`, `Incidents recorded: 0`, `hash = 66fd02c0b9e15a9138afe115512ae129a03b2ee0880ff64a4e5a99cc0a1f49dd` |
-| `scan-raw --ordinal 50 --limit 3` | Indexed seek to `segment_000001.tape`, `seek_offset = 32`, `seek_ordinal = 1`, returned `3` frames (`ord = 50..=52`) |
+| Session & Durability | `session = 1`, `flushes = 6`, `durable_offset = 11367` (`dropped = 0`, `reconnects = 0`, `idle_timeouts = 0`) |
+| Venue Messages & Watchdog Self-Heal | `binance: messages=331, snapshots=3, resnapshots=1, unknown_sym=0`; `kraken: messages=494, resubscribes=0, unknown_sym=0` |
+| `verify` (`O(1)` Zero-Alloc Stream) | `version = 3`, `records = 828`, `compressed = 533`, **`ratio = 1.71x`**, `torn_tail_bytes = 0`, `full_hash = true`, `sha256 = 294dec2aaaf7eb7a...` |
+| `replay --instrument BTC-USDT` | `records = 497`, `last_ordinal = 828`, Binance `usable=true (Valid)` & Kraken `usable=true (Valid)`, `Incidents recorded: 0`, `hash = 94ca02efaec07c05...` |
+| `scan-raw --ordinal 65 --limit 3` | Direct `.idx` file-seek hit `segment_000001.tape`, `seek_offset = 21232`, `seek_ordinal = 65`, returned `ord = 65..=67` |
 
 ---
 

@@ -11,7 +11,10 @@ use tokio::net::TcpListener;
 use tokio_tungstenite::accept_async;
 use tokio_tungstenite::tungstenite::Message;
 
-use market_data_recorder::adapter::{VenueEvent, decode_record_payload};
+use market_data_recorder::adapter::{
+    AdapterScratch, VenueEvent, decode_record_payload, decode_record_with_scratch,
+};
+use market_data_recorder::bench::run_benchmark_suite;
 use market_data_recorder::capture::{
     InboundFrame, run_bounded_burst, run_bounded_burst_with_delays,
 };
@@ -26,7 +29,8 @@ use market_data_recorder::query::{
 };
 use market_data_recorder::reducer::{DualVenueReducer, OrderBook};
 use market_data_recorder::tape::{
-    SegmentedTapeWriter, TAPE_MAGIC, TapeRecord, TapeSink, TapeStream, TapeWriter,
+    SegmentedTapeWriter, SessionManifest, TAPE_FORMAT_VERSION, TAPE_FORMAT_VERSION_V2,
+    TAPE_HEADER_LEN, TAPE_MAGIC, TapeRecord, TapeSink, TapeStream, TapeWriter, UnifiedTapeStream,
     read_sparse_index, read_tape_from_offset,
 };
 use market_data_recorder::types::{
@@ -754,7 +758,7 @@ fn fast_tail_seek_lz4_v2_compression_and_segment_rotation() {
     let manifest = dir.path().join("v2.manifest.json");
 
     let mut w1 = TapeWriter::open_or_create(&tape, &manifest).unwrap();
-    assert_eq!(w1.format_version(), 2);
+    assert_eq!(w1.format_version(), TAPE_FORMAT_VERSION);
     assert!(!w1.used_fast_tail_recovery());
     for i in 0..5u64 {
         w1.append(
@@ -985,6 +989,7 @@ async fn live_ws_rest_connector_end_to_end_local_mock() {
     cfg.duration = Duration::from_millis(350);
     cfg.binance_ws_url = Some(format!("ws://{b_ws_addr}"));
     cfg.pairs[0].binance_rest_url = Some(format!("http://{http_addr}/api/v3/depth"));
+    cfg.pairs[0].kraken_pair = "BTC/USD".into();
     cfg.kraken_ws_url = format!("ws://{k_ws_addr}");
 
     let report = run_live_capture(cfg).await.unwrap();
@@ -1188,9 +1193,10 @@ async fn live_watchdog_auto_resnapshot_on_gap_idle_timeout_and_multi_pair() {
         tape.clone(),
         manifest,
         None,
-        vec!["BTC-USDT".into(), "ETH-USDT".into()],
+        vec!["BTC-USDT=btcusdt:BTC/USD".into(), "ETH-USDT".into()],
         1,
-    );
+    )
+    .unwrap();
     cfg.duration = Duration::from_millis(850);
     cfg.idle_read_timeout = Duration::from_millis(140);
     cfg.binance_ws_url = Some(format!("ws://{b_ws_addr}"));
@@ -1339,7 +1345,7 @@ async fn live_watchdog_heals_initial_snapshot_failure_and_preserves_quote_curren
             let _ = tokio::time::timeout(Duration::from_millis(100), ws.next()).await;
             let _ = tokio::time::timeout(Duration::from_millis(100), ws.next()).await;
             // Send corrupted initial snapshot (`checksum: 111`) -> was_valid was false!
-            let bad_snap = r#"{"channel":"book","type":"snapshot","data":[{"symbol":"BTC/USDT","bids":[{"price":"45283.5","qty":"1.0"}],"asks":[{"price":"45285.2","qty":"1.0"}],"checksum":111}]}"#;
+            let bad_snap = r#"{"channel":"book","type":"snapshot","data":[{"symbol":"BTC/USD","bids":[{"price":"45283.5","qty":"1.0"}],"asks":[{"price":"45285.2","qty":"1.0"}],"checksum":111}]}"#;
             let _ = ws.send(Message::Text(bad_snap.into())).await;
 
             // Expect unsubscribe + subscribe recovery sent by watchdog even when initial snapshot failed!
@@ -1363,6 +1369,7 @@ async fn live_watchdog_heals_initial_snapshot_failure_and_preserves_quote_curren
     cfg.resync_cooldown = Duration::from_millis(50);
     cfg.binance_ws_url = Some(format!("ws://{b_ws_addr}"));
     cfg.pairs[0].binance_rest_url = Some(format!("http://{http_addr}/api/v3/depth"));
+    cfg.pairs[0].kraken_pair = "BTC/USD".into();
     cfg.kraken_ws_url = format!("ws://{k_ws_addr}");
 
     let report = run_live_capture(cfg).await.unwrap();
@@ -1375,4 +1382,295 @@ async fn live_watchdog_heals_initial_snapshot_failure_and_preserves_quote_curren
             && matches!(inc.reason, InvalidReason::ChecksumMismatch { .. })
             && inc.restored_ordinal.is_some()
     }));
+}
+
+#[test]
+fn v3_long_instrument_and_v2_backward_compat_zero_alloc_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let long_inst = "1000SHIB-PERPETUAL-2026";
+    assert!(long_inst.len() > 16);
+
+    // Default v3 cleanly handles >16-byte instrument names and LZ4 compression
+    let v3_tape = dir.path().join("v3_long.tape");
+    let v3_manifest = dir.path().join("v3_long.manifest.json");
+    let mut w3 = TapeWriter::open_or_create(&v3_tape, &v3_manifest).unwrap();
+    assert_eq!(w3.format_version(), TAPE_FORMAT_VERSION);
+    w3.append_fast(
+        Venue::Binance,
+        Channel::BinanceSnapshot,
+        long_inst,
+        1_731_000_000_000_000_000,
+        None,
+        br#"{"lastUpdateId":10,"bids":[["0.000025","100.0"]],"asks":[["0.000026","100.0"]]}"#,
+    )
+    .unwrap();
+    w3.flush().unwrap();
+    drop(w3);
+
+    let (v3_out, _, _) = replay_tape(&v3_tape, long_inst, None, None, None, 5000).unwrap();
+    assert_eq!(v3_out.records_replayed, 1);
+    assert_eq!(v3_out.binance.validity, BookValidity::Valid);
+
+    // Legacy v2 files still open and replay transparently with zero-alloc borrowed decoder
+    let v2_tape = dir.path().join("v2_legacy.tape");
+    let v2_manifest = dir.path().join("v2_legacy.manifest.json");
+    let mut w2 = TapeWriter::open_or_create_with_options(
+        &v2_tape,
+        &v2_manifest,
+        TAPE_FORMAT_VERSION_V2,
+        true,
+    )
+    .unwrap();
+    assert_eq!(w2.format_version(), TAPE_FORMAT_VERSION_V2);
+    w2.append_fast(
+        Venue::Kraken,
+        Channel::KrakenBook,
+        "BTC-USDT",
+        1_731_000_000_000_000_000,
+        None,
+        &kraken_official_worked_example_json(),
+    )
+    .unwrap();
+    w2.flush().unwrap();
+    drop(w2);
+
+    let mut scratch = AdapterScratch::new();
+    let mut stream = TapeStream::open(&v2_tape, 0).unwrap();
+    let rec = stream.read_next_borrowed().unwrap().unwrap();
+    assert_eq!(rec.instrument, "BTC-USDT");
+    let mut decoded = 0usize;
+    decode_record_with_scratch(rec.venue, rec.channel, rec.raw_bytes, &mut scratch, |_| {
+        decoded += 1;
+    })
+    .unwrap();
+    assert_eq!(decoded, 1);
+}
+
+#[test]
+fn non_monotonic_receipt_ns_idx_seek_and_empty_instrument_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let seg_dir = dir.path().join("out_of_order");
+    let ckpt_path = dir.path().join("empty_inst.ckpt.json");
+
+    let mut sink = TapeSink::open(&seg_dir, seg_dir.join("m.json"), Some(2048)).unwrap();
+    let payload = br#"{"E":1000,"U":100,"u":100,"b":[],"a":[]}"#;
+
+    // Emit 160 frames spanning >2 INDEX_STRIDE (64) boundaries and multiple rolling segments.
+    // Every 8th frame intentionally has a slightly earlier cross-venue receipt_ns than its peer!
+    let base = 1_731_000_000_000_000_000u64;
+    let target_oob_ts = base + 99_500_000u64;
+    for i in 1..=160u64 {
+        let ts = if i == 100 {
+            target_oob_ts
+        } else {
+            base + i * 1_000_000
+        };
+        sink.append_fast(
+            if i % 2 == 0 {
+                Venue::Kraken
+            } else {
+                Venue::Binance
+            },
+            Channel::BinanceDiff,
+            "ETH-USDT",
+            ts,
+            None,
+            payload,
+        )
+        .unwrap();
+    }
+    sink.flush().unwrap();
+    drop(sink);
+
+    // Seeking by receipt_ns right after frame 99 (1_731_000_000_099_500_000) must NOT miss out-of-order ord 100
+    let window = scan_raw_from_index(&seg_dir, AsOfTarget::ReceiptNs(target_oob_ts), 3).unwrap();
+    assert!(window.records_returned >= 2);
+    assert!(window.records.iter().any(|r| r.capture_ordinal == 100));
+
+    // Replaying a non-present instrument with --save-checkpoint across multi-segment dir must save
+    // the LAST segment name paired with durable_end_offset so resume succeeds cleanly!
+    let (empty_out, _, _) =
+        replay_tape(&seg_dir, "SOL-USDT", None, Some(&ckpt_path), None, 2000).unwrap();
+    assert_eq!(empty_out.records_replayed, 0);
+    let ckpt = ReplayCheckpoint::load_checked(&ckpt_path).unwrap();
+    assert!(ckpt.segment_name.is_some());
+    assert_ne!(ckpt.segment_name.as_deref(), Some("segment_000001.tape"));
+    let (resumed_empty, _, _) =
+        replay_tape(&seg_dir, "SOL-USDT", Some(&ckpt_path), None, None, 2000).unwrap();
+    assert_eq!(resumed_empty.records_replayed, 0);
+}
+
+#[test]
+fn crash_mid_segment_roll_never_double_counts_total_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let seg_dir = dir.path().join("seg_recovery");
+    let k_snap = kraken_official_worked_example_json();
+
+    let mut sink1 = TapeSink::open(&seg_dir, seg_dir.join("m.json"), Some(1024)).unwrap();
+    for i in 0..10u64 {
+        sink1
+            .append_fast(
+                Venue::Kraken,
+                Channel::KrakenBook,
+                "BTC-USDT",
+                1_731_000_000_000_000_000 + i * 1_000_000,
+                None,
+                &k_snap,
+            )
+            .unwrap();
+    }
+    sink1.flush().unwrap();
+    assert_eq!(sink1.manifest_total_records(), 10);
+    drop(sink1);
+
+    // Append torn trailing bytes to the active tail segment and reopen -> must recover cleanly with exact total_records
+    let raw_manifest = std::fs::read_to_string(seg_dir.join("segments_manifest.json")).unwrap();
+    let manifest: SessionManifest = serde_json::from_str(&raw_manifest).unwrap();
+    let active_path = seg_dir.join(manifest.active_segment.unwrap());
+    {
+        let mut f = OpenOptions::new().append(true).open(&active_path).unwrap();
+        f.write_all(&[0x30, 0x00, 0x00, 0x00, 0xAA, 0xBB, 0xCC])
+            .unwrap();
+        f.sync_all().unwrap();
+    }
+
+    let mut sink2 = TapeSink::open(&seg_dir, seg_dir.join("m.json"), Some(1024)).unwrap();
+    assert_eq!(sink2.recovered_torn_bytes(), 7);
+    assert_eq!(sink2.manifest_total_records(), 10);
+    for i in 10..15u64 {
+        sink2
+            .append_fast(
+                Venue::Kraken,
+                Channel::KrakenBook,
+                "BTC-USDT",
+                1_731_000_000_000_000_000 + i * 1_000_000,
+                None,
+                &k_snap,
+            )
+            .unwrap();
+    }
+    sink2.flush().unwrap();
+    assert_eq!(sink2.manifest_total_records(), 15);
+    assert!(sink2.durable_offset() >= TAPE_HEADER_LEN);
+    drop(sink2);
+
+    let mut verify_stream = UnifiedTapeStream::open(&seg_dir, 0).unwrap();
+    let mut streamed = 0u64;
+    for item in &mut verify_stream {
+        let _ = item.unwrap();
+        streamed += 1;
+    }
+    assert_eq!(streamed, 15);
+}
+
+#[tokio::test]
+async fn live_rejects_invalid_pairs_unknown_symbols_and_splits_mixed_kraken_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let bad_err = LiveCaptureConfig::public_pairs(
+        dir.path().join("bad.tape"),
+        dir.path().join("bad.json"),
+        None,
+        vec!["BTC-USDT=bad_override".into()],
+        1,
+    );
+    assert!(matches!(bad_err, Err(RecorderError::InvalidArgument(_))));
+
+    let tape = dir.path().join("strict_sym.tape");
+    let manifest = dir.path().join("strict_sym.manifest.json");
+
+    // Mock HTTP REST for Binance
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = http_listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let body =
+                r#"{"lastUpdateId":100,"bids":[["45282.0","1.0"]],"asks":[["45286.0","1.0"]]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    // Binance mock sends valid BTCUSDT diff + unmapped XYZUSDT diff (must be counted and dropped!)
+    let b_ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let b_ws_addr = b_ws_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = b_ws_listener.accept().await
+            && let Ok(mut ws) = accept_async(stream).await
+        {
+            let ok_diff = r#"{"stream":"btcusdt@depth@100ms","data":{"e":"depthUpdate","s":"BTCUSDT","E":1731000000010,"U":99,"u":101,"b":[["45283.5","1.2"]],"a":[["45285.2","0.8"]]}}"#;
+            let rogue_diff = r#"{"stream":"xyzusdt@depth@100ms","data":{"e":"depthUpdate","s":"XYZUSDT","E":1731000000015,"U":1,"u":2,"b":[["9.0","100.0"]],"a":[["10.0","100.0"]]}}"#;
+            let _ = ws.send(Message::Text(ok_diff.into())).await;
+            let _ = ws.send(Message::Text(rogue_diff.into())).await;
+            tokio::time::sleep(Duration::from_millis(450)).await;
+        }
+    });
+
+    // Kraken mock sends unmapped XRP/USD frame + heterogeneous batch mixing BTC/USDT and ETH/USDT in ONE message!
+    let k_ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let k_ws_addr = k_ws_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = k_ws_listener.accept().await
+            && let Ok(mut ws) = accept_async(stream).await
+        {
+            let _ = tokio::time::timeout(Duration::from_millis(80), ws.next()).await;
+            let _ = tokio::time::timeout(Duration::from_millis(80), ws.next()).await;
+            let rogue_k = r#"{"channel":"trade","type":"update","data":[{"symbol":"XRP/USD","price":"2.1","qty":"10.0","side":"buy","trade_id":1}]}"#;
+            let mixed_trades = r#"{"channel":"trade","type":"update","data":[{"symbol":"BTC/USDT","price":"45284.0","qty":"0.01","side":"buy","trade_id":10,"timestamp_ms":1731000000020},{"symbol":"ETH/USDT","price":"2850.0","qty":"0.20","side":"sell","trade_id":11,"timestamp_ms":1731000000025}]}"#;
+            let _ = ws.send(Message::Text(rogue_k.into())).await;
+            let _ = ws.send(Message::Text(mixed_trades.into())).await;
+            tokio::time::sleep(Duration::from_millis(450)).await;
+        }
+    });
+
+    let mut cfg = LiveCaptureConfig::public_pairs(
+        tape.clone(),
+        manifest,
+        None,
+        vec!["BTC-USDT".into(), "ETH-USDT".into()],
+        1,
+    )
+    .unwrap();
+    cfg.duration = Duration::from_millis(450);
+    cfg.binance_ws_url = Some(format!("ws://{b_ws_addr}"));
+    cfg.pairs[0].binance_rest_url = Some(format!("http://{http_addr}/api/v3/depth"));
+    cfg.pairs[1].binance_rest_url = Some(format!("http://{http_addr}/api/v3/depth"));
+    cfg.kraken_ws_url = format!("ws://{k_ws_addr}");
+
+    let report = run_live_capture(cfg).await.unwrap();
+    assert!(report.binance_unknown_symbol_frames >= 1);
+    assert!(report.kraken_unknown_symbol_frames >= 1);
+
+    // Ensure BTC-USDT best bid wasn't poisoned by XYZUSDT (9.0) or XRP/USD, and ETH-USDT received split trade!
+    let (btc_out, _, _) = replay_tape(&tape, "BTC-USDT", None, None, None, 5000).unwrap();
+    assert_eq!(btc_out.binance.validity, BookValidity::Valid);
+    assert_ne!(
+        btc_out
+            .binance
+            .top
+            .bid_price
+            .map(|p| p.format_canonical())
+            .as_deref(),
+        Some("9.0")
+    );
+    let eth_export = dir.path().join("eth_split");
+    let eth_sum = export_for_workstation(&tape, &eth_export, "split-v1", "ETH-USDT", 5000).unwrap();
+    assert_eq!(eth_sum.trade_count, 1);
+}
+
+#[test]
+fn benchmark_suite_reports_high_sample_stats_and_durable_fsync_phase() {
+    let report = run_benchmark_suite(256, 3, 1).unwrap();
+    assert!(report.zero_alloc_tape_append.latency.sample_count >= 12);
+    assert!(report.streaming_lz4_tape_replay.latency.sample_count >= 12);
+    assert!(report.durable_group_commit_256.throughput_events_per_sec > 0.0);
+    assert_eq!(
+        report.full_parse_to_publish.final_book_digest,
+        report.streaming_lz4_tape_replay.final_book_digest
+    );
 }

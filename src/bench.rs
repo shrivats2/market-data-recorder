@@ -5,11 +5,15 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::adapter::{VenueEvent, decode_record_payload};
+use crate::adapter::{
+    AdapterScratch, BorrowedVenueEvent, VenueEvent, decode_record_payload,
+    decode_record_with_scratch,
+};
+use crate::capture::DEFAULT_FLUSH_BATCH_RECORDS;
 use crate::error::RecorderError;
 use crate::query::kraken_official_worked_example_json;
 use crate::reducer::{DualVenueReducer, OrderBook};
-use crate::tape::{TapeRecord, TapeStream, TapeWriter, now_utc_ns};
+use crate::tape::{BorrowedTapeRecord, TapeRecord, TapeStream, TapeWriter, now_utc_ns};
 use crate::types::{BookLevel, Channel, CompactToken, FixedPoint, Venue};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,6 +65,7 @@ pub struct BenchmarkSuiteReport {
     pub in_memory_book_mutation: BenchPhaseReport,
     pub heavy_50level_on_1000deep: BenchPhaseReport,
     pub zero_alloc_tape_append: BenchPhaseReport,
+    pub durable_group_commit_256: BenchPhaseReport,
     pub streaming_lz4_tape_replay: BenchPhaseReport,
 }
 
@@ -294,13 +299,24 @@ fn build_seeded_workload(
     for i in 0..events_per_run {
         let ordinal = 4 + i as u64;
         let receipt_ns = 1_700_000_000_003_000_000 + (i as u64) * 100_000;
-        let price_step = (i % 5) as u64;
-        let qty_frac = 1000_0000u64 + ((i % 97) as u64) * 10_000;
-        let qty_str = format!("0.{qty_frac:08}");
+        let price_step = ((i * 17) % 64) as u64;
+        let delete_tick = i % 14 == 0;
+        let qty_frac = if delete_tick {
+            0u64
+        } else {
+            1000_0000u64 + ((i % 97) as u64) * 10_000
+        };
+        let qty_str = if delete_tick {
+            "0.00000000".to_string()
+        } else {
+            format!("0.{qty_frac:08}")
+        };
+        let kraken_qty_frac = 1000_0000u64 + ((i % 97) as u64) * 10_000;
+        let kraken_qty_str = format!("0.{kraken_qty_frac:08}");
 
         let (venue, channel, raw_bytes, venue_time_ns) = if i % 2 == 0 {
-            let bp = format!("45283.{}", 5 + price_step);
-            let ap = format!("45285.{}", 2 + price_step);
+            let bp = format!("45283.{price_step:02}");
+            let ap = format!("45285.{:02}", 10 + price_step);
             let uid = next_b_uid;
             next_b_uid += 1;
             let raw = format!(
@@ -326,9 +342,9 @@ fn build_seeded_workload(
             let raw = kraken_update_payload_with_top10_checksum(
                 &mut shadow_kraken_book,
                 bp,
-                &qty_str,
+                &kraken_qty_str,
                 ap,
-                &qty_str,
+                &kraken_qty_str,
             )?;
             (Venue::Kraken, Channel::KrakenBook, raw, None)
         };
@@ -371,16 +387,30 @@ pub fn run_benchmark_suite(
     let (base_reducer, prepared, fixture_sha256_prefix) = build_seeded_workload(events_per_run)?;
     let sample_batch_size = 64usize.min(events_per_run);
 
-    // Phase 1: Full parse-to-publish (JSON RawValue decode + fixed-point parse + BTreeMap reduce + top_of_book)
+    // Phase 1: Zero-alloc parse-to-publish (DeserializeSeed JSON decode + fixed-point + BTreeMap reduce + top_of_book)
+    let mut scratch = AdapterScratch::new();
     for _ in 0..warmup_runs {
         let mut r = base_reducer.clone();
         for item in &prepared {
-            let evt = decode_record_payload(
+            let brec = BorrowedTapeRecord {
+                raw_offset: item.record.raw_offset,
+                next_offset: item.record.next_offset,
+                session_id: item.record.session_id,
+                capture_ordinal: item.record.capture_ordinal,
+                receipt_ns: item.record.receipt_ns,
+                venue_time_ns: item.record.venue_time_ns,
+                venue: item.record.venue,
+                channel: item.record.channel,
+                instrument: &item.record.instrument,
+                raw_bytes: &item.record.raw_bytes,
+            };
+            decode_record_with_scratch(
                 item.record.venue,
                 item.record.channel,
                 &item.record.raw_bytes,
+                &mut scratch,
+                |evt: BorrowedVenueEvent<'_>| r.apply_borrowed_event(&brec, evt),
             )?;
-            r.apply_event(&item.record, evt);
             black_box(r.binance.book.top_of_book());
             black_box(r.kraken.book.top_of_book());
         }
@@ -396,12 +426,25 @@ pub fn run_benchmark_suite(
         for chunk in prepared.chunks(sample_batch_size) {
             let t0 = Instant::now();
             for item in chunk {
-                let evt = decode_record_payload(
+                let brec = BorrowedTapeRecord {
+                    raw_offset: item.record.raw_offset,
+                    next_offset: item.record.next_offset,
+                    session_id: item.record.session_id,
+                    capture_ordinal: item.record.capture_ordinal,
+                    receipt_ns: item.record.receipt_ns,
+                    venue_time_ns: item.record.venue_time_ns,
+                    venue: item.record.venue,
+                    channel: item.record.channel,
+                    instrument: &item.record.instrument,
+                    raw_bytes: &item.record.raw_bytes,
+                };
+                decode_record_with_scratch(
                     item.record.venue,
                     item.record.channel,
                     &item.record.raw_bytes,
+                    &mut scratch,
+                    |evt| r.apply_borrowed_event(&brec, evt),
                 )?;
-                r.apply_event(&item.record, evt);
                 black_box(r.binance.book.top_of_book());
                 black_box(r.kraken.book.top_of_book());
             }
@@ -480,61 +523,137 @@ pub fn run_benchmark_suite(
     let _ = std::fs::remove_file(&tape_path);
     let _ = std::fs::remove_file(&manifest_path);
 
-    let mut append_samples = Vec::with_capacity(runs);
+    let mut append_samples = Vec::with_capacity((events_per_run / sample_batch_size) * runs + runs);
     let mut append_total_ns = 0u128;
     for run_idx in 0..(1 + runs) {
         let _ = std::fs::remove_file(&tape_path);
         let _ = std::fs::remove_file(&manifest_path);
         let mut writer = TapeWriter::open_or_create(&tape_path, &manifest_path)?;
-        let t0 = Instant::now();
-        for item in &prepared {
-            writer.append_fast(
-                item.record.venue,
-                item.record.channel,
-                &item.record.instrument,
-                item.record.receipt_ns,
-                item.record.venue_time_ns,
-                &item.record.raw_bytes,
-            )?;
+        let run_start = Instant::now();
+        for chunk in prepared.chunks(sample_batch_size) {
+            let t0 = Instant::now();
+            for item in chunk {
+                writer.append_fast(
+                    item.record.venue,
+                    item.record.channel,
+                    &item.record.instrument,
+                    item.record.receipt_ns,
+                    item.record.venue_time_ns,
+                    &item.record.raw_bytes,
+                )?;
+            }
+            let ns = t0.elapsed().as_nanos();
+            if run_idx >= 1 {
+                append_samples.push((ns / chunk.len() as u128) as u64);
+            }
         }
         writer.flush()?;
-        let elapsed_ns = t0.elapsed().as_nanos();
+        let elapsed_ns = run_start.elapsed().as_nanos();
         if run_idx >= 1 {
             append_total_ns += elapsed_ns;
-            append_samples.push((elapsed_ns / events_per_run as u128) as u64);
         }
     }
 
     let append_elapsed_sec = append_total_ns as f64 / 1_000_000_000.0;
     let zero_alloc_tape_append = BenchPhaseReport {
         phase_name: "zero_alloc_tape_append",
-        description: "Scratch-reusing LZ4 v2 append_fast + CRC32 + sparse .idx + flush per run",
+        description: "Scratch-reusing LZ4 v3 append_fast + CRC32 + sparse .idx + final run flush",
         runs,
         warmup_runs: 1,
         events_per_run,
         total_measured_events,
         total_elapsed_ms: append_total_ns as f64 / 1_000_000.0,
         throughput_events_per_sec: (total_measured_events as f64) / append_elapsed_sec.max(1e-9),
-        latency: build_latency_distribution(append_samples, events_per_run),
+        latency: build_latency_distribution(append_samples, sample_batch_size),
         final_book_digest: full_parse_to_publish.final_book_digest.clone(),
     };
 
-    let mut tape_samples = Vec::with_capacity(runs);
+    // Phase 3b: Production durable group-commit path (sync_data + manifest atomic rename every 256 records)
+    let dur_runs = runs.clamp(1, 3);
+    let dur_events = events_per_run.clamp(DEFAULT_FLUSH_BATCH_RECORDS, 2048);
+    let dur_slice = &prepared[..dur_events];
+    let mut dur_samples =
+        Vec::with_capacity((dur_events / sample_batch_size) * dur_runs + dur_runs);
+    let mut dur_total_ns = 0u128;
+    let dur_tape = bench_dir.join("bench_durable.tape");
+    let dur_manifest = bench_dir.join("bench_durable_manifest.json");
+    for run_idx in 0..(1 + dur_runs) {
+        let _ = std::fs::remove_file(&dur_tape);
+        let _ = std::fs::remove_file(&dur_manifest);
+        let mut writer = TapeWriter::open_or_create(&dur_tape, &dur_manifest)?;
+        let mut written_since_flush = 0usize;
+        let run_start = Instant::now();
+        for chunk in dur_slice.chunks(sample_batch_size) {
+            let t0 = Instant::now();
+            for item in chunk {
+                writer.append_fast(
+                    item.record.venue,
+                    item.record.channel,
+                    &item.record.instrument,
+                    item.record.receipt_ns,
+                    item.record.venue_time_ns,
+                    &item.record.raw_bytes,
+                )?;
+                written_since_flush += 1;
+                if written_since_flush >= DEFAULT_FLUSH_BATCH_RECORDS {
+                    writer.flush()?;
+                    written_since_flush = 0;
+                }
+            }
+            if run_idx >= 1 {
+                dur_samples.push((t0.elapsed().as_nanos() / chunk.len() as u128) as u64);
+            }
+        }
+        writer.flush()?;
+        if run_idx >= 1 {
+            dur_total_ns += run_start.elapsed().as_nanos();
+        }
+    }
+    let dur_measured = dur_runs * dur_events;
+    let dur_elapsed_sec = dur_total_ns as f64 / 1_000_000_000.0;
+    let durable_group_commit_256 = BenchPhaseReport {
+        phase_name: "durable_group_commit_256",
+        description: "End-to-end append_fast + OS sync_data() fsync & atomic manifest rename every 256 frames",
+        runs: dur_runs,
+        warmup_runs: 1,
+        events_per_run: dur_events,
+        total_measured_events: dur_measured,
+        total_elapsed_ms: dur_total_ns as f64 / 1_000_000.0,
+        throughput_events_per_sec: (dur_measured as f64) / dur_elapsed_sec.max(1e-9),
+        latency: build_latency_distribution(dur_samples, sample_batch_size),
+        final_book_digest: full_parse_to_publish.final_book_digest.clone(),
+    };
+
+    let mut tape_samples = Vec::with_capacity((events_per_run / sample_batch_size) * runs + runs);
     let mut tape_total_ns = 0u128;
     let mut final_tape_digest = String::new();
     let mut compression_ratio = 1.0f64;
 
     for run_idx in 0..(warmup_runs + runs) {
         let mut r = base_reducer.clone();
-        let t0 = Instant::now();
+        let mut t0 = Instant::now();
+        let mut chunk_count = 0usize;
+        let run_start = Instant::now();
         let mut stream = TapeStream::open(&tape_path, 0)?;
-        for item in &mut stream {
-            let rec = item?;
-            let evt = decode_record_payload(rec.venue, rec.channel, &rec.raw_bytes)?;
-            r.apply_event(&rec, evt);
+        while let Some(rec) = stream.read_next_borrowed()? {
+            decode_record_with_scratch(
+                rec.venue,
+                rec.channel,
+                rec.raw_bytes,
+                &mut scratch,
+                |evt| r.apply_borrowed_event(&rec, evt),
+            )?;
             black_box(r.binance.book.top_of_book());
+            chunk_count += 1;
+            if chunk_count >= sample_batch_size {
+                if run_idx >= warmup_runs {
+                    tape_samples.push((t0.elapsed().as_nanos() / chunk_count as u128) as u64);
+                }
+                chunk_count = 0;
+                t0 = Instant::now();
+            }
         }
-        let elapsed_ns = t0.elapsed().as_nanos();
+        let elapsed_ns = run_start.elapsed().as_nanos();
         let s_stats = stream.finish_stats();
         if s_stats.stored_payload_bytes > 0 {
             compression_ratio =
@@ -542,7 +661,6 @@ pub fn run_benchmark_suite(
         }
         if run_idx >= warmup_runs {
             tape_total_ns += elapsed_ns;
-            tape_samples.push((elapsed_ns / events_per_run as u128) as u64);
             final_tape_digest = r.canonical_hash();
         }
     }
@@ -551,14 +669,14 @@ pub fn run_benchmark_suite(
     let tape_elapsed_sec = tape_total_ns as f64 / 1_000_000_000.0;
     let streaming_lz4_tape_replay = BenchPhaseReport {
         phase_name: "streaming_lz4_tape_replay",
-        description: "O(1) TapeStream LZ4 v2 file read + CRC32 verify + RawValue decode + DualVenueReducer replay",
+        description: "Zero-alloc TapeStream read_next_borrowed + CRC32 + LZ4 + DeserializeSeed decode + book reduce",
         runs,
         warmup_runs,
         events_per_run,
         total_measured_events,
         total_elapsed_ms: tape_total_ns as f64 / 1_000_000.0,
         throughput_events_per_sec: (total_measured_events as f64) / tape_elapsed_sec.max(1e-9),
-        latency: build_latency_distribution(tape_samples, events_per_run),
+        latency: build_latency_distribution(tape_samples, sample_batch_size),
         final_book_digest: final_tape_digest,
     };
 
@@ -613,7 +731,7 @@ pub fn run_benchmark_suite(
     Ok(BenchmarkSuiteReport {
         environment: env,
         fixture_sha256_prefix,
-        workload_mix: "50% Binance diff + 50% Kraken update (2-level light AND 50-level on 1000-deep heavy stress)",
+        workload_mix: "50% Binance diff (64-tick spread + 0-qty deletes) + 50% Kraken update + 50-lvl 1000-deep w/ deletes + durable fsync@256",
         peak_rss_bytes,
         peak_rss_mib,
         lz4_tape_compression_ratio: compression_ratio,
@@ -621,6 +739,7 @@ pub fn run_benchmark_suite(
         in_memory_book_mutation,
         heavy_50level_on_1000deep,
         zero_alloc_tape_append,
+        durable_group_commit_256,
         streaming_lz4_tape_replay,
     })
 }
@@ -659,7 +778,12 @@ fn build_heavy_1000deep_workload(event_count: usize) -> Result<HeavyWorkload, Re
             let offset = (i * 7 + j * 13) % 900;
             let bp_s = format!("{}.00", 50_000 - offset);
             let ap_s = format!("{}.00", 50_001 + offset);
-            let q_s = format!("1.{:08}", ((i + j) % 900) + 1);
+            // Alternate 0-quantity deletes with fresh insertions so BTreeMap exercises real removals & splits
+            let q_s = if (i + j) % 7 == 0 {
+                "0.00000000".to_string()
+            } else {
+                format!("1.{:08}", ((i + j) % 900) + 1)
+            };
             b.push(BookLevel {
                 price: FixedPoint::parse(&bp_s)?,
                 price_token: CompactToken::from_str_token(&bp_s)?,
